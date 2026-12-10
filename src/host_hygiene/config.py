@@ -223,21 +223,7 @@ def default_path() -> Path:
     return Path(platformdirs.user_config_dir("host-hygiene", appauthor=False)) / "host-hygiene.toml"
 
 
-ALLOW_FORMS = (
-    '{ exe = "/abs/path" }, { exe_prefix = "/abs/dir/" } or { name = "x", root_parent = "y" }'
-)
-
-
-def _prefix_problem(prefix: str, platform: str) -> str:
-    if platform == "windows":
-        return "the exe_prefix form is not supported on Windows"
-    if not os.path.isabs(prefix):
-        return "exe_prefix must be an absolute path"
-    if not prefix.endswith(("/", os.sep)):
-        return "exe_prefix must end with a path separator"
-    if os.path.normpath(prefix) in ("/", os.sep):
-        return "exe_prefix may not be the filesystem root"
-    return ""
+ALLOW_FORMS = '{ exe = "/abs/path" } or { name = "x", root_parent = "y" }'
 
 
 def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, ...]:
@@ -260,13 +246,6 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
                 check.add(f"{at}: exe must be an absolute path")
             else:
                 entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
-        elif keys == {"exe_prefix"}:
-            problem = _prefix_problem(item["exe_prefix"], platform)
-            if problem:
-                check.add(f"{at}: {problem}")
-            else:
-                prefix = os.path.normpath(item["exe_prefix"]) + os.sep
-                entries.append(AllowEntry(exe_prefix=prefix))
         elif keys == {"name", "root_parent"}:
             if platform == "windows":
                 check.add(f"{at}: the name and root_parent form is POSIX only")

@@ -411,7 +411,6 @@ def _view(process: psutil.Process) -> _ProcessView:
 @dataclass(frozen=True)
 class AllowEntry:
     exe: str = ""
-    exe_prefix: str = ""
     name: str = ""
     root_parent: str = ""
 
@@ -444,36 +443,18 @@ def _exe_matches(process: psutil.Process, path: str) -> bool:
         from host_hygiene import winsec
 
         return winsec.normal(exe) == winsec.normal(path) and winsec.trusted_exe(path)
-    return exe == os.path.normpath(path) and _root_owned_unwritable(path)
+    if exe != os.path.normpath(path) or not _root_owned_unwritable(path):
+        return False
+    if sys.platform == "darwin":
+        try:
+            return bool(_file_flags(path) & SF_RESTRICTED)
+        except OSError:
+            return False
+    return True
 
 
 def _file_flags(path: str) -> int:
     return getattr(os.stat(path), "st_flags", 0)
-
-
-def _prefix_matches(process: psutil.Process, prefix: str) -> bool:
-    exe = _read_exe(process)
-    if exe is None or sys.platform == "win32" or not exe.startswith(prefix):
-        return False
-    if not _root_owned_unwritable(exe):
-        return False
-    top = prefix.rstrip(os.sep) or os.sep
-    directory = os.path.dirname(exe)
-    while True:
-        if not _root_owned_unwritable(directory):
-            return False
-        if directory == top:
-            break
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            return False
-        directory = parent
-    if sys.platform == "darwin":
-        try:
-            return bool(_file_flags(exe) & SF_RESTRICTED)
-        except OSError:
-            return False
-    return True
 
 
 def _parent_matches(
@@ -504,8 +485,6 @@ def _allowed(
 ) -> bool:
     for entry in allow:
         if entry.exe and _exe_matches(process, entry.exe):
-            return True
-        if entry.exe_prefix and _prefix_matches(process, entry.exe_prefix):
             return True
         if entry.name and entry.root_parent and _parent_matches(process, entry, table):
             return True
