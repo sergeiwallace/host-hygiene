@@ -5,7 +5,7 @@
 [package]
 apply = false
 state_dir = "auto"
-event_budget_seconds = 60
+event_budget_seconds = 120
 delete_veto = []
 scheduler = "native"
 pre_run = []
