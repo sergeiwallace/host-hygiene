@@ -91,8 +91,12 @@ class VolumeTierState:
     skipped: Mapping[Dimension, str] = field(default_factory=dict)
 
     @property
+    def over_act(self) -> bool:
+        return self.tier in (Tier.ACT, Tier.CRITICAL)
+
+    @property
     def acting(self) -> bool:
-        return self.tier in (Tier.ACT, Tier.CRITICAL, Tier.UNKNOWN)
+        return self.over_act or self.tier is Tier.UNKNOWN
 
     def as_json(self) -> dict[str, object]:
         return {
