@@ -156,12 +156,17 @@ no fallback is tried. `status --json` names the backend in use.
 failures in a row), never run more than twice its interval after install, or unknown. A corrupt
 history or state file reads as unknown, is named in `problems`, and is left in place.
 `status --json` also lists each root's quarantine leftovers (entries and bytes), which a
-refused or interrupted delete leaves behind for you to inspect. A later pass purges a leftover
-once nothing in it has changed for `quarantine_grace_seconds` (default one day, at least 600):
-each pass that runs an `owner-root` or `age-residue` class checks the quarantine dirs of that
-class's roots, and each leftover goes through the same bound delete, with the residency and
-flock proofs run again. The purge is reported as the `quarantine-purge` class and follows the
-`apply` setting of the classes that cover the root.
+refused or interrupted delete leaves behind for you to inspect. Each delete moves its candidate
+into a holder dir it has just created inside the quarantine dir, so the holder's own mtime is
+the time of quarantine on every OS. A later pass purges a leftover once nothing in it, the
+holder, any subdirectory or symlink included, has changed for `quarantine_grace_seconds`
+(default one day, at least 600); on POSIX the entry's ctime counts too. A leftover with more
+entries than the age walk reads is kept. Each pass that runs an `owner-root` or `age-residue`
+class checks the quarantine dirs of that class's roots, never another root's, and never a
+quarantine path that is a symlink. Each leftover goes through the same bound delete, with the
+residency and flock proofs run again. The purge is reported as the `quarantine-purge` class
+and follows the `apply` setting of the classes that cover the root: a root covered only by
+`apply = false` classes gets a plan and no delete.
 
 `bytes_freed` counts allocated blocks (`st_blocks * 512`) on POSIX, so a sparse file counts
 what it held on disk, not its apparent size. Windows counts the file size.
@@ -177,9 +182,9 @@ pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 - Every proof answers proved, refused or unknown. Unknown never deletes.
 - A candidate is bound at proof time: its `(st_dev, st_ino)`, its parent's, and a manifest of
   every descendant's identity. The delete runs relative to held directory fds: the candidate is
-  renamed into a quarantine dir inside its root, its identity is checked, the proofs are run
-  again, and each descendant is renamed into a fresh 0700 isolation dir, compared with the
-  manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
+  renamed into a fresh holder dir in a quarantine dir inside its root, its identity is checked,
+  the proofs are run again, and each descendant is renamed into a fresh 0700 isolation dir,
+  compared with the manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
   the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
