@@ -1,0 +1,146 @@
+"""An exit event records the owner's death and waits out its grace, so the event alone reaps."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pytest
+from conftest import BUDGET_SECONDS, TIME_SCALE, cli_json, run_cli
+
+from host_hygiene import owner, pytest_plugin
+from host_hygiene.cli import main
+
+GRACE = 1.0 * TIME_SCALE
+EXIT_PASS = """
+[[class]]
+name = "scratch"
+kind = "owner-root"
+roots = ["tmp"]
+grace_seconds = {grace}
+
+[[pass]]
+name = "fast"
+classes = ["scratch"]
+every_seconds = 300
+on = ["pytest-end", "session-end"]
+"""
+
+
+def _write(setup, *, grace: float = GRACE, budget: float = BUDGET_SECONDS) -> None:
+    setup.write(EXIT_PASS.format(grace=grace))
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+
+
+def _pytest_root(setup, children):
+    process = children.start()
+    root = owner.create_root(
+        setup.root, label=pytest_plugin.LABEL, pid=process.pid, producer=pytest_plugin.PRODUCER
+    )
+    basetemp = root / pytest_plugin.BASETEMP
+    basetemp.mkdir()
+    (basetemp / "test_file.txt").write_text("left by a test")
+    return root, process
+
+
+def _event(capsys, setup, pid: int, kind: str = "pytest-end"):
+    started = time.monotonic()
+    code, value = cli_json(capsys, "event", kind, "--pid", str(pid), "--config", str(setup.file))
+    return code, value, time.monotonic() - started
+
+
+def _objects(text: str) -> list[dict]:
+    decoder = json.JSONDecoder()
+    found, index = [], 0
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        value, index = decoder.raw_decode(text, index)
+        found.append(value)
+    return found
+
+
+def test_given_a_pytest_end_event_alone_then_it_waits_out_the_grace_and_reaps_the_basetemp(
+    setup, children, capsys
+):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+    assert elapsed >= GRACE
+
+
+def test_given_an_owner_still_alive_then_the_event_neither_waits_nor_reaps(setup, children, capsys):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+
+    code, value, _ = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert root.exists()
+    item = json.loads((setup.state / "events" / "done" / "pytest-end.json").read_text())
+    assert "ready" not in item
+
+
+def _claimed(setup) -> bool:
+    pending = setup.state / "events" / "pending"
+    return pending.is_dir() and not any(pending.iterdir())
+
+
+def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, children, capsys):
+    _write(setup)
+    first_root, first = _pytest_root(setup, children)
+    second_root, second = _pytest_root(setup, children)
+    children.stop(first)
+    children.stop(second)
+    codes = []
+    argv = ["event", "pytest-end", "--pid", str(first.pid), "--config", str(setup.file)]
+    worker = threading.Thread(target=lambda: codes.append(main(argv)))
+    worker.start()
+    deadline = time.monotonic() + 5 * TIME_SCALE
+    while not _claimed(setup) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    code, value, _ = _event(capsys, setup, second.pid)
+    first_still_draining = worker.is_alive()
+    worker.join()
+
+    assert (code, value["reason"]) == (0, "worker-busy")
+    assert first_still_draining
+    drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
+    assert codes == [0]
+    assert len(drained) == 1
+    assert not first_root.exists()
+    assert not second_root.exists()
+
+
+@pytest.mark.parametrize("over", [0.0, 1.0])
+def test_given_an_event_budget_at_or_under_the_grace_then_config_check_refuses_it(
+    setup, capsys, over
+):
+    _write(setup, grace=BUDGET_SECONDS + over, budget=BUDGET_SECONDS)
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "event_budget_seconds" in err
+    assert "grace_seconds" in err
+
+
+def test_given_a_budget_over_the_grace_then_config_check_accepts_it(setup, capsys):
+    _write(setup)
+
+    code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 0
