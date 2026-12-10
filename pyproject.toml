@@ -34,6 +34,7 @@ packages = ["src/host_hygiene"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
