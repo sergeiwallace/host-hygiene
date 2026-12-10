@@ -260,15 +260,17 @@ def drain(config: Config, *, budget: float, now: float | None = None) -> tuple[s
             return "worker-busy", results
         longest = _longest_grace(config)
         started = time.monotonic()
+        ceiling = started + longest + budget
         waited = 0.0
+        deadline = started + budget
         for _ in range(MAX_CLAIM_ROUNDS):
-            if time.monotonic() >= started + waited + budget:
+            if time.monotonic() >= deadline:
                 break
             items = _claim(root, dirs)
             if not items:
                 break
-            waited += _wait_for_grace(items, max(0.0, longest - waited))
-            deadline = started + waited + budget
+            waited += _wait_for_grace(items, min(longest, ceiling - time.monotonic()))
+            deadline = min(started + waited + budget, ceiling)
             kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
             ran: set[str] = set()
             due = _due(config, kinds, ran, time.time() if now is None else now)
