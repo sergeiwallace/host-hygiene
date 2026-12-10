@@ -424,7 +424,9 @@ class OwnerProcessClass:
             return refused("process", "environ-unknown")
         if not marker:
             return refused("process", "no-marker")
-        if record.sid is not None:
+        if hasattr(os, "getsid"):
+            if record.sid is None:
+                return refused("process", "owner-sid-unknown")
             sid = owner.session_id(candidate.pid)
             if sid is None:
                 return refused("process", "session-unknown")
