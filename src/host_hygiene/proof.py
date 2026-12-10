@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -44,6 +45,7 @@ class ProofResult:
     verdict: Verdict
     stage: str
     reason: str
+    detail: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.verdict, Verdict):
@@ -57,7 +59,10 @@ class ProofResult:
         return self.verdict is Verdict.PROVED
 
     def as_json(self) -> dict[str, str]:
-        return {"verdict": self.verdict.value, "stage": self.stage, "reason": self.reason}
+        value = {"verdict": self.verdict.value, "stage": self.stage, "reason": self.reason}
+        if self.detail:
+            value["detail"] = self.detail
+        return value
 
 
 PROVED = ProofResult(Verdict.PROVED, "proof", "all-checks-held")
@@ -322,6 +327,7 @@ class ResidencyResult:
     state: Residency
     pids: tuple[int, ...] = ()
     reason: str = ""
+    unreadable: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass
@@ -367,26 +373,92 @@ def _view(process: psutil.Process) -> _ProcessView:
     return view
 
 
-def _non_dumpable(pid: int) -> bool:
-    if not sys.platform.startswith("linux"):
-        return False
+@dataclass(frozen=True)
+class AllowEntry:
+    exe: str = ""
+    name: str = ""
+    root_parent: str = ""
+
+
+def _root_owned_unwritable(path: str) -> bool:
     try:
-        return os.stat(f"/proc/{pid}/fd").st_uid != os.getuid()
+        info = os.stat(path)
     except OSError:
         return False
+    if info.st_uid != 0 or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP and info.st_gid in {os.getgid(), *os.getgroups()}:
+        return False
+    return not os.access(path, os.W_OK)
+
+
+def _exe_matches(process: psutil.Process, path: str) -> bool:
+    try:
+        exe = process.exe()
+    except psutil.Error:
+        return False
+    if not exe or os.path.realpath(exe) != os.path.normpath(path):
+        return False
+    return _root_owned_unwritable(path)
+
+
+def _parent_matches(
+    process: psutil.Process, entry: AllowEntry, table: dict[int, psutil.Process]
+) -> bool:
+    try:
+        if process.name() != entry.name:
+            return False
+        parent_pid = process.ppid()
+        started = process.create_time()
+    except psutil.Error:
+        return False
+    parent = table.get(parent_pid)
+    if parent_pid in (0, 1) or parent is None:
+        return False
+    try:
+        return (
+            parent.uids().real == 0
+            and parent.name() == entry.root_parent
+            and parent.create_time() < started
+        )
+    except psutil.Error:
+        return False
+
+
+def _allowed(
+    process: psutil.Process, allow: tuple[AllowEntry, ...], table: dict[int, psutil.Process]
+) -> bool:
+    for entry in allow:
+        if entry.exe and _exe_matches(process, entry.exe):
+            return True
+        if entry.name and entry.root_parent and _parent_matches(process, entry, table):
+            return True
+    return False
+
+
+def _label(process: psutil.Process) -> str:
+    try:
+        return process.name()
+    except psutil.Error:
+        return ""
+
+
+PROCESS_SOURCE: Callable[[], Iterable[psutil.Process]] = psutil.process_iter
 
 
 @dataclass(frozen=True)
 class ResidencySnapshot:
     views: tuple[_ProcessView, ...]
-    unreadable: tuple[int, ...]
+    unreadable: tuple[tuple[int, str], ...]
 
     @classmethod
-    def take(cls) -> ResidencySnapshot:
+    def take(cls, *, allow: Iterable[AllowEntry] = ()) -> ResidencySnapshot:
+        allowed = tuple(allow)
         own = os.getpid()
         me: object = psutil.Process().username() if sys.platform == "win32" else os.getuid()
         views, unreadable = [], []
-        for process in psutil.process_iter():
+        table = {process.pid: process for process in PROCESS_SOURCE()}
+        for process in table.values():
             if process.pid == own:
                 continue
             same = _same_user(process, me)
@@ -394,13 +466,13 @@ class ResidencySnapshot:
                 continue
             try:
                 if same is None:
-                    continue
+                    raise psutil.AccessDenied(process.pid)
                 views.append(_view(process))
-            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            except psutil.NoSuchProcess:
                 continue
             except psutil.Error:
-                if not _non_dumpable(process.pid):
-                    unreadable.append(process.pid)
+                if not _allowed(process, allowed, table):
+                    unreadable.append((process.pid, _label(process)))
         return cls(tuple(views), tuple(unreadable))
 
     def residents(self, path: Path) -> ResidencyResult:
@@ -414,7 +486,7 @@ class ResidencySnapshot:
         if pids:
             return ResidencyResult("resident", pids, "process-in-tree")
         if self.unreadable:
-            return ResidencyResult("unknown", (), "unreadable-same-user-process")
+            return ResidencyResult("unknown", (), "unreadable-same-user-process", self.unreadable)
         return ResidencyResult("none")
 
 

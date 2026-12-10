@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import json
 import math
@@ -17,7 +18,7 @@ from typing import Any
 
 import psutil
 
-from host_hygiene import measure, owner, process, state
+from host_hygiene import measure, owner, process, proof, state
 from host_hygiene.config import ClassConfig, Config
 from host_hygiene.proof import (
     PROVED,
@@ -78,8 +79,11 @@ class RunContext:
 
     def snapshot(self) -> ResidencySnapshot:
         if self._snapshot is None:
-            self._snapshot = ResidencySnapshot.take()
+            self._snapshot = self.fresh_snapshot()
         return self._snapshot
+
+    def fresh_snapshot(self) -> ResidencySnapshot:
+        return ResidencySnapshot.take(allow=self.config.package.residency_unreadable_allow)
 
     def processes_changed(self) -> None:
         self._snapshot = None
@@ -181,15 +185,20 @@ def _owner_dead_past_grace(
     return record, None
 
 
+def _unreadable_detail(found) -> str:
+    return ", ".join(f"pid {pid} ({name or 'name-unreadable'})" for pid, name in found.unreadable)
+
+
 def _residency_and_flock(
-    path: Path, snapshot: ResidencySnapshot | None, *, residency: bool, flock: bool
+    path: Path, snapshot: ResidencySnapshot, *, residency: bool, flock: bool
 ) -> ProofResult | None:
     if residency:
-        found = (snapshot or ResidencySnapshot.take()).residents(path)
+        found = snapshot.residents(path)
         if found.state == "resident":
             return refused("residency", "resident")
         if found.state == "unknown":
-            return refused("residency", found.reason or "unknown")
+            reason = refused("residency", found.reason or "unknown")
+            return dataclasses.replace(reason, detail=_unreadable_detail(found))
     if flock:
         state = flock_state(path)
         if state == "held":
@@ -222,7 +231,9 @@ class OwnerRootClass:
         _, refusal = _owner_dead_past_grace(where, self.klass, ctx)
         if refusal is not None:
             return refusal
-        refusal = _residency_and_flock(where, snapshot, residency=True, flock=True)
+        refusal = _residency_and_flock(
+            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+        )
         return refusal or PROVED
 
 
@@ -287,7 +298,7 @@ class AgeResidueClass:
                 return refused("age", "too-young")
         refusal = _residency_and_flock(
             where,
-            snapshot,
+            snapshot or ctx.fresh_snapshot(),
             residency="not-resident" in self.klass.require,
             flock="no-flock" in self.klass.require,
         )
@@ -331,7 +342,7 @@ def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
     wanted = {_normal(str(root)): root for root in roots}
     found: dict[Path, set[int]] = {root: set() for root in roots}
     own = os.getpid()
-    for proc in psutil.process_iter():
+    for proc in proof.PROCESS_SOURCE():
         if proc.pid == own or _same_user(proc) is not True:
             continue
         try:

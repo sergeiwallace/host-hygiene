@@ -15,7 +15,7 @@ from typing import Any
 import platformdirs
 
 from host_hygiene.policy import Band, band_from_pressure
-from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT
+from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT, AllowEntry
 
 KINDS = ("owner-root", "owner-process", "age-residue", "tool-command", "command")
 PATH_KINDS = ("owner-root", "owner-process", "age-residue")
@@ -53,6 +53,7 @@ PACKAGE_KEYS = {
     "signal_broker",
     "signal_keep_exe",
     "manifest_limit",
+    "residency_unreadable_allow",
 }
 VOLUME_KEYS = {"name", "path"}
 ROOT_KEYS = {"name", "path"}
@@ -111,6 +112,7 @@ class PackageConfig:
     signal_broker: tuple[str, ...] = ()
     signal_keep_exe: tuple[str, ...] = ()
     manifest_limit: int = DEFAULT_MANIFEST_LIMIT
+    residency_unreadable_allow: tuple[AllowEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,40 @@ def default_path() -> Path:
     if configured:
         return Path(configured)
     return Path(platformdirs.user_config_dir("host-hygiene", appauthor=False)) / "host-hygiene.toml"
+
+
+ALLOW_FORMS = '{ exe = "/abs/path" } or { name = "x", root_parent = "y" }'
+
+
+def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, ...]:
+    where = "[package] residency_unreadable_allow"
+    if not isinstance(value, list):
+        check.add(f"{where} must be a list of tables, each {ALLOW_FORMS}")
+        return ()
+    entries = []
+    for index, item in enumerate(value):
+        at = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            check.add(f"{at} must be a table, {ALLOW_FORMS}; a bare name is not accepted")
+            continue
+        keys = set(item)
+        if not all(isinstance(v, str) and v.strip() for v in item.values()):
+            check.add(f"{at}: every value must be a non-empty string")
+        elif keys == {"exe"}:
+            if platform == "windows":
+                check.add(f"{at}: the exe form is not supported on Windows")
+            elif not os.path.isabs(item["exe"]):
+                check.add(f"{at}: exe must be an absolute path")
+            else:
+                entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
+        elif keys == {"name", "root_parent"}:
+            if platform == "windows":
+                check.add(f"{at}: the name and root_parent form is POSIX only")
+            else:
+                entries.append(AllowEntry(name=item["name"], root_parent=item["root_parent"]))
+        else:
+            check.add(f"{at} has keys {sorted(keys)}; it must be exactly {ALLOW_FORMS}")
+    return tuple(entries)
 
 
 def current_platform() -> str:
@@ -364,7 +400,12 @@ def _package(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         check.add("[package] manifest_limit must be a positive integer")
         limit = DEFAULT_MANIFEST_LIMIT
-    for key in ("delete_veto", "pre_run", "signal_broker", "signal_keep_exe"):
+    for key in (
+        "delete_veto",
+        "pre_run",
+        "signal_broker",
+        "signal_keep_exe",
+    ):
         value = table.get(key, [])
         if not _strings(value):
             check.add(f"[package] {key} must be a list of strings")
@@ -395,6 +436,11 @@ def _package(
         signal_broker=lists["signal_broker"],
         signal_keep_exe=lists["signal_keep_exe"],
         manifest_limit=limit,
+        residency_unreadable_allow=_allow_entries(
+            table.get("residency_unreadable_allow", []),
+            check,
+            overlay.get("platform") or current_platform(),
+        ),
     )
 
 

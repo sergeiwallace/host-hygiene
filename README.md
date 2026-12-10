@@ -72,6 +72,7 @@ pre_run = []                # argv run before each pass: 0 runs, 75 holds, other
 signal_broker = []          # macOS: argv that receives one signal request as JSON on stdin
 signal_keep_exe = []        # executables that are never signalled
 manifest_limit = 50000      # descendants bound at proof time; over it the proof is unknown
+residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
 
 [[volume]]                  # a filesystem to measure for pressure
 name = "tmp"
@@ -170,12 +171,46 @@ history or state file reads as unknown, is named in `problems`, and is left in p
 - `apply = false` plans only. A dry run changes nothing.
 - `pre_run` exiting 75 holds the pass with nothing deleted; a pass started by pressure skips it.
 
+## Unreadable processes and the allow list
+
+Residency reads every same-user process's cwd and open files. A process that exits mid-read is
+gone and is skipped. A process that denies the read might hold a file in the root, so the
+answer is unknown and the root is kept with `residency/unreadable-same-user-process`; the
+record names the pid and the process name.
+
+`[package] residency_unreadable_allow` lets you declare that a specific unreadable process
+holds no file in a reap root. Each entry is such a declared trust. The default is empty, and an
+entry takes one of two forms:
+
+```toml
+residency_unreadable_allow = [
+  { exe = "/usr/sbin/example-daemon" },
+  { name = "sshd", root_parent = "sshd" },
+]
+```
+
+- `exe` matches when the process's executable resolves to exactly that path, and the path is
+  owned by root and not writable by the running user. An unreadable executable never matches.
+- `name` with `root_parent` matches when the process has that name and its parent (never pid
+  1) runs as root, has the `root_parent` name, and started before the process, read from the
+  same process table. This form exists because a non-dumpable process hides its executable
+  too.
+
+A bare name, a `name` without `root_parent`, or any other key fails `config check`. Both forms
+are POSIX only; on Windows the allow list must be empty, because file ownership and write access
+cannot be checked reliably with the standard library there. The allow list never applies to
+`owner-process` signalling: a process whose environment cannot be read is always kept.
+
+Threat model: the proofs guard against accidental loss, not against a hostile process. A
+same-user process can already delete the user's files. Faking the `root_parent` form needs a
+root-owned parent, which takes a privilege escalation, and that is outside the model.
+
 ## Platform notes
 
-- Linux: a same-user process that is not dumpable (its `/proc/PID/fd` is owned by another uid,
-  as with some setuid helpers) cannot be inspected. It is discounted from residency instead of
-  making every proof unknown. Processes are signalled through a pidfd, so a recycled pid is never
-  hit.
+- Linux: a same-user process that is not dumpable (sshd's privilege-separated children, some
+  setuid helpers) has unreadable open files, cwd and exe, so it keeps every root until an allow
+  entry covers it (see below). Processes are signalled through a pidfd, so a recycled pid is
+  never hit.
 - Windows: there is no flock. The lock proof opens each file with an exclusive sharing mode; a
   file another process holds open fails that open and reads as locked. `msvcrt.locking` is a
   byte-range lock, not a flock, and is not used. Residency uses the Restart Manager. Deletes go
