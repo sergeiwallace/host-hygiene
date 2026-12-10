@@ -38,7 +38,10 @@ FLOCK_ONLY = _age_pass('["no-flock", "visible"]')
 
 def _age(path, seconds: float = 7200) -> None:
     then = time.time() - seconds
-    os.utime(path, (then, then), follow_symlinks=False)
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, (then, then), follow_symlinks=False)
+    else:
+        os.utime(path, (then, then))
 
 
 def _residue(result) -> dict:
