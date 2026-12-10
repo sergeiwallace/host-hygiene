@@ -27,6 +27,9 @@ pre_run = []
 #   { exe = "/usr/libexec/nsurlsessiond" },
 #   { exe = "/usr/libexec/knowledge-agent" },
 #   { exe = "/usr/libexec/routined" },
+#   { exe = "/System/Library/PrivateFrameworks/ScreenTimeCore.framework/Versions/A/ScreenTimeAgent" },
+#   { exe = "/System/Library/PrivateFrameworks/CoreDuetContext.framework/Versions/A/Resources/ContextStoreAgent" },
+#   { exe = "/System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent" },
 # Windows: no example. Add only single-purpose OS executables that `status` names on the
 # host, by exact path, after checking them; svchost.exe hosts per-user services, so never it.
 residency_unreadable_allow = []

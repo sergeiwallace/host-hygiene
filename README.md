@@ -255,9 +255,10 @@ has its own rule:
   the entry. `name`/`root_parent` fails `config check`. The template has no Windows example:
   `svchost.exe`, for one, hosts per-user services and must not be listed.
 
-The template's macOS examples are exact paths measured on one Mac; agents under
-`/System/Library/` are left out because their paths vary. A host adds what its own `status`
-output names.
+The template's macOS examples are exact paths measured on one Mac with macOS 27, each checked
+as root-owned, not user-writable and SIP-restricted, with a realpath equal to the path. Paths
+under `/System/Library/` can move between macOS releases, so check each one on the host. A host
+adds what its own `status` output names.
 
 There is no directory-wide form: a trusted tree would also cover binaries nobody reviewed, such
 as a setuid tool started from inside an owner root.
