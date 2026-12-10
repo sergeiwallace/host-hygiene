@@ -116,11 +116,13 @@ Class kinds:
   process was visible. The grace clock starts at the first DEAD reading, taken either by a pass
   or by an exit event that names the owner with `--pid` or `--path`. An exit event records that
   reading at the event's time and waits until it is as old as the largest `grace_seconds` of the
-  `owner-root` and `owner-process` classes in the passes it runs. Only then does
-  `event_budget_seconds` start for those passes, so the wait never uses up the budget, and the
-  exit itself reaps the root. If a slow host still overruns the budget, the passes not yet run
-  are recorded `deferred` and the next fast pass runs them. Events that arrive while one is
-  waiting coalesce into that one drain. A process that dies with no event (a crash, a kill) is
+  `owner-root` and `owner-process` classes in the passes it runs, then runs them within
+  `event_budget_seconds`, so the wait never uses up the budget. When those passes finish inside
+  the budget, the exit itself reaps the root. The whole drain keeps one deadline, that grace wait
+  plus the budget, counted from when it starts, including the rounds for events that arrive
+  while it waits; those events return at once. When the deadline passes, events still queued
+  stay queued and the passes not yet run are recorded `deferred`, for the next event or fast
+  pass. A process that dies with no event (a crash, a kill) is
   reaped by a later fast pass once `grace_seconds` have passed since the pass that first read it
   DEAD. `config check` refuses an `event_budget_seconds` below the largest `term_seconds` of the
   evented `owner-process` classes plus 30 seconds.
