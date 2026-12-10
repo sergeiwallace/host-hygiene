@@ -26,6 +26,7 @@ from host_hygiene.proof import (
 
 QUARANTINE_DIR = ".host-hygiene-quarantine"
 QUARANTINE_MODE = 0o700
+BLOCK_BYTES = 512
 SHARING_RETRY_SECONDS = 0.2
 VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
@@ -232,7 +233,7 @@ class _FdTree:
                 raise _Changed() from error
             return 0
         os.unlink(name, dir_fd=isolation)
-        return info.st_size
+        return allocated_bytes(info)
 
     def close(self, ref: int) -> None:
         os.close(ref)
@@ -277,6 +278,11 @@ class _PathTree:
 
     def close(self, ref: str) -> None:
         return None
+
+
+def allocated_bytes(info: os.stat_result) -> int:
+    blocks = getattr(info, "st_blocks", None)
+    return info.st_size if blocks is None else blocks * BLOCK_BYTES
 
 
 def _is_dir(info: os.stat_result) -> bool:
@@ -337,7 +343,7 @@ def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int)
         os.rmdir(iso_name, dir_fd=parent)
         return freed
     info, identity = _entry(tree, parent, name, manifest, device)
-    freed = 0 if _is_dir(info) else info.st_size
+    freed = 0 if _is_dir(info) else allocated_bytes(info)
     if _is_dir(info):
         ref = tree.open_dir(parent, name)
         try:
