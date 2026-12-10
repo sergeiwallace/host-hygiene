@@ -27,7 +27,6 @@ BUILTIN_EVENTS = (
     "session-end",
     "agent-end",
     "pytest-end",
-    "cx-end",
     "worktree-removed",
     "install",
     "pressure",

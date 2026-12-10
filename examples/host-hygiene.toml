@@ -74,7 +74,7 @@ timeout_seconds = 600
 name = "fast"
 classes = ["session-leftovers", "session-scratch", "tmp-residue"]
 every_seconds = 300
-on = ["session-end", "agent-end", "pytest-end", "cx-end", "worktree-removed", "install", "pressure"]
+on = ["session-end", "agent-end", "pytest-end", "worktree-removed", "install", "pressure"]
 
 [[pass]]
 name = "daily"
