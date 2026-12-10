@@ -262,3 +262,22 @@ def test_given_the_root_replaced_before_the_broker_call_then_the_broker_is_not_c
     assert outcome.action == "kept"
     assert outcome.proof.reason == "root-changed"
     assert not request.exists()
+
+
+def test_given_an_owner_record_without_a_session_id_then_the_candidate_is_refused(setup, children):
+    if not hasattr(os, "getsid"):
+        pytest.skip("Windows: no POSIX sessions")
+    setup.write(LEFTOVERS)
+    root, owner_process = dead_owner_root(setup, children)
+    record = root / owner.OWNER_FILE
+    value = json.loads(record.read_text())
+    value["sid"] = None
+    record.write_text(json.dumps(value))
+    leftover = children.start(cwd=root, marker=root)
+    children.stop(owner_process)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert alive(leftover)
+    assert root.exists()
+    assert _refused(result, "leftovers") == {"process/owner-sid-unknown": 1}

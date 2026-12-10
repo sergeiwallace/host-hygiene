@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 from conftest import OWNER_ROOT_PASS, dead_owner_root
 
 from host_hygiene import delete
-from host_hygiene.proof import PROVED, Candidate, bind
+from host_hygiene.proof import PROVED, Candidate, SharingViolation, bind, path_identity
 from host_hygiene.run import run_pass
 
 
@@ -264,3 +265,111 @@ def test_given_a_veto_that_exits_1_when_a_pass_runs_then_the_whole_batch_is_kept
 
     assert first.exists() and second.exists()
     assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+
+
+def test_given_a_windows_entry_replaced_before_its_handle_delete_then_the_replacement_survives(
+    tmp_path, monkeypatch
+):
+    if sys.platform != "win32":
+        pytest.skip("Windows only: the handle-bound path tree deletes there")
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    delete_entry = delete._PathTree.delete
+    replaced = []
+
+    def replace_then_delete(self, parent, name, expected, is_dir):
+        if name == "a.txt":
+            path = Path(parent) / name
+            path.rename(Path(parent) / "a.old")
+            path.write_text("replacement")
+            replaced.append(path)
+        delete_entry(self, parent, name, expected, is_dir)
+
+    monkeypatch.setattr(delete._PathTree, "delete", replace_then_delete)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "changed-after-proof"
+    assert replaced[0].read_text() == "replacement"
+
+
+def test_given_a_read_only_file_in_a_proved_tree_when_reclaimed_then_it_is_removed(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    os.chmod(victim / "a.txt", stat.S_IREAD)
+
+    outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
+
+    assert outcome.action == "removed"
+    assert not victim.exists()
+
+
+def test_given_a_file_held_open_without_delete_sharing_then_the_delete_retries_once_and_refuses(
+    tmp_path, monkeypatch
+):
+    if sys.platform != "win32":
+        pytest.skip("Windows only: POSIX has no sharing modes")
+    held = tmp_path / "held.txt"
+    held.write_text("open")
+    opens = []
+    open_entry = delete._open_entry
+
+    def counting(kernel32, path, access):
+        opens.append(path)
+        return open_entry(kernel32, path, access)
+
+    monkeypatch.setattr(delete, "_open_entry", counting)
+    monkeypatch.setattr(delete, "SHARING_RETRY_SECONDS", 0.0)
+
+    with open(held) as handle, pytest.raises(SharingViolation):
+        delete._delete_by_handle(str(held), path_identity(held))
+        handle.read()
+
+    assert len(opens) == 2
+    assert held.read_text() == "open"
+
+
+def _posix_only() -> None:
+    if not hasattr(os, "getuid"):
+        pytest.skip("Windows: the quarantine owner and mode check is POSIX only")
+
+
+def test_given_a_quarantine_dir_with_a_loose_mode_when_reclaimed_then_the_delete_is_refused(
+    tmp_path,
+):
+    _posix_only()
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    quarantine = root / delete.QUARANTINE_DIR
+    quarantine.mkdir()
+    os.chmod(quarantine, 0o755)
+
+    outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "quarantine-unusable"
+    assert (victim / "a.txt").exists()
+
+
+def test_given_a_quarantine_dir_owned_by_another_user_when_reclaimed_then_it_is_not_reused(
+    tmp_path, monkeypatch
+):
+    _posix_only()
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    (root / delete.QUARANTINE_DIR).mkdir(mode=0o700)
+    other = os.getuid() + 1
+    monkeypatch.setattr(delete.os, "getuid", lambda: other)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "quarantine-unusable"
+    assert (victim / "a.txt").exists()

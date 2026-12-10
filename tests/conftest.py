@@ -106,6 +106,12 @@ def own_process_tree(monkeypatch):
     monkeypatch.setattr(proof, "PROCESS_SOURCE", _own_tree)
 
 
+@pytest.fixture(autouse=True)
+def visible_host(request, monkeypatch):
+    if request.node.get_closest_marker("real_visibility") is None:
+        monkeypatch.setattr(proof, "scan_visibility", lambda: proof.Visibility("visible", "", 1, 0))
+
+
 class Setup:
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path

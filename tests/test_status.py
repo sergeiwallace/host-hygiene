@@ -254,3 +254,17 @@ def test_given_the_scheduler_fails_when_removing_or_kicking_then_it_exits_non_ze
     assert "scheduler refused" in err
     assert (setup.state / "scheduler.json").read_text() == before
     assert not (setup.state / "history").exists()
+
+
+def test_given_quarantine_leftovers_then_status_reports_their_count_and_bytes(setup, capsys):
+    setup.write(OWNER_ROOT_PASS)
+    quarantine = setup.root / ".host-hygiene-quarantine"
+    (quarantine / "left").mkdir(parents=True)
+    (quarantine / "left" / "data").write_bytes(b"x" * 10)
+    (quarantine / "loose").write_bytes(b"y" * 5)
+
+    _, value = _status(setup, capsys)
+
+    assert value["quarantine"] == [
+        {"root": "tmp", "path": str(quarantine), "entries": 2, "bytes": 15}
+    ]

@@ -282,3 +282,54 @@ def test_given_a_pressure_started_run_then_pre_run_is_skipped(setup, children):
 
     assert result.outcome == "completed"
     assert not root.exists()
+
+
+def test_given_a_host_defined_event_kind_when_it_fires_then_its_passes_run(setup, children, capsys):
+    setup.write(OWNER_ROOT_PASS.replace('on = ["session-end"]', 'on = ["deploy-done"]'))
+    root, owner_process = dead_owner_root(setup, children)
+    children.stop(owner_process)
+
+    check, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
+    code, value = cli_json(capsys, "event", "deploy-done", "--config", str(setup.file))
+
+    assert check == 0
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "deploy-done"}]
+    assert not root.exists()
+
+
+def test_given_cx_end_when_checked_then_it_is_no_longer_a_built_in_kind():
+    from host_hygiene.config import BUILTIN_EVENTS
+
+    assert "cx-end" not in BUILTIN_EVENTS
+
+
+def test_given_two_concurrent_claimers_then_each_item_is_claimed_once_without_error(setup):
+    import threading
+
+    setup.write(OWNER_ROOT_PASS)
+    config = setup.load()
+    root = trigger.events_root(config)
+    for source in ("pid:1", "pid:2", "pid:3"):
+        trigger._persist("session-end", source, root, 1.0)
+    dirs = trigger._dirs(root)
+    start = threading.Barrier(2)
+    results, errors = [], []
+
+    def claim():
+        start.wait()
+        try:
+            results.append(trigger._claim(root, dirs))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=claim) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert sum(len(found) for found in results) == 3
+    assert list(dirs["pending"].iterdir()) == []
+    assert list(dirs["claimed"].iterdir()) == []

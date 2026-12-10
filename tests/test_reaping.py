@@ -6,6 +6,7 @@ import os
 import sys
 import time
 
+import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, dead_owner_root
 
 from host_hygiene.proof import Visibility
@@ -223,3 +224,18 @@ def test_given_apply_false_when_a_pass_runs_then_it_deletes_nothing_and_reports_
 
     assert root.exists()
     assert result.classes[0]["would_remove"] == 1
+
+
+@pytest.mark.real_visibility
+def test_given_the_real_visibility_read_when_a_pass_runs_then_its_verdict_gates_the_reap(
+    setup, children
+):
+    setup.write(OWNER_ROOT_PASS)
+    root, owner_process = dead_owner_root(setup, children)
+    children.stop(owner_process)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert result.visibility["readable"] > 0
+    assert result.visibility["state"] in ("visible", "blind")
+    assert root.exists() is (result.visibility["state"] == "blind")

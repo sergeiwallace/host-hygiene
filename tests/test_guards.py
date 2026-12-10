@@ -112,3 +112,23 @@ def test_given_the_process_module_when_parsed_then_no_group_signal_reaches_a_can
 
     assert offenders == []
     assert "killpg" in _attribute_names(tree)
+
+
+RENAMERS = {"replace", "rename", "renames"}
+STATE_REPLACE = {("state.py", "replace_file")}
+
+
+def test_given_every_module_but_delete_when_parsed_then_only_the_state_helper_renames_files():
+    hits = []
+    for path, tree in _modules():
+        if path.name == "delete.py":
+            continue
+        allowed = _inside(tree, path.name, STATE_REPLACE)
+        for node in ast.walk(tree):
+            if id(node) in allowed or not isinstance(node, ast.Call):
+                continue
+            owner, called = _called(node)
+            if (owner, called) in {("os", name) for name in RENAMERS} | {("shutil", "move")}:
+                hits.append(f"{path.name}:{node.lineno}:{owner}.{called}")
+
+    assert hits == []

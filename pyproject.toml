@@ -42,3 +42,4 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:host_hygiene"
+markers = ["real_visibility: read the host's real process visibility"]
