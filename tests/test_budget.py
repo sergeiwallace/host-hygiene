@@ -1,0 +1,148 @@
+"""The pass time budget, its resume cursor, and expensive inputs read once per run."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+from host_hygiene import classes, proof
+from host_hygiene.run import cursor_path, run_pass
+
+
+def _exe() -> str:
+    return sys.executable.replace(os.sep, "/")
+
+
+def _counting(setup, name: str, sleep: float = 0.0) -> str:
+    log = (setup.tmp_path / f"{name}.log").as_posix()
+    return setup.script(
+        f"{name}.py",
+        f"""
+        import json, time
+        time.sleep({sleep})
+        open("{log}", "a").write("ran\\n")
+        print(json.dumps({{"reclaimed": 0, "bytes_freed": 0, "refused": 0, "errors": []}}))
+        """,
+    )
+
+
+def _runs(setup, name: str) -> int:
+    log = setup.tmp_path / f"{name}.log"
+    return len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def _budget_pass(setup) -> None:
+    slow = _counting(setup, "slow", sleep=1.5)
+    later = _counting(setup, "later")
+    setup.write(
+        f"""
+        [[class]]
+        name = "slow"
+        kind = "command"
+        run = ["{_exe()}", "{slow}"]
+
+        [[class]]
+        name = "later"
+        kind = "command"
+        run = ["{_exe()}", "{later}"]
+
+        [[pass]]
+        name = "fast"
+        classes = ["slow", "later"]
+        every_seconds = 300
+        time_budget_seconds = 1
+        on = ["session-end"]
+        """
+    )
+
+
+def test_given_a_tiny_budget_when_it_runs_out_then_the_rest_is_deferred_and_resumed(setup):
+    _budget_pass(setup)
+    config = setup.load()
+
+    first = run_pass(config, "fast")
+
+    assert first.outcome == "partial-deferred"
+    assert [c["status"] for c in first.classes] == ["completed", "deferred"]
+    assert _runs(setup, "later") == 0
+    assert cursor_path(config, "fast").exists()
+
+    second = run_pass(config, "fast")
+
+    assert second.outcome == "completed"
+    assert (_runs(setup, "slow"), _runs(setup, "later")) == (1, 1)
+
+
+def test_given_a_corrupt_cursor_when_the_pass_runs_then_it_restarts_and_records_why(setup):
+    _budget_pass(setup)
+    config = setup.load()
+    cursor = cursor_path(config, "fast")
+    cursor.parent.mkdir(parents=True)
+    cursor.write_text("{broken")
+
+    result = run_pass(config, "fast")
+
+    assert result.reason.startswith("cursor-unreadable")
+    assert _runs(setup, "slow") == 1
+    assert cursor.read_text() == "{broken"
+
+
+THREE_ROOTS = """
+[[root]]
+name = "second"
+path = "{second}"
+
+[[root]]
+name = "third"
+path = "{third}"
+
+[[class]]
+name = "residue"
+kind = "age-residue"
+roots = ["tmp", "second", "third"]
+match = ["tmp*"]
+exclude = ["tmp-keep*"]
+min_age_seconds = 600
+require = ["not-resident", "no-flock", "visible"]
+
+[[pass]]
+name = "fast"
+classes = ["residue"]
+every_seconds = 300
+on = ["session-end"]
+"""
+
+
+def test_given_three_roots_then_patterns_compile_once_and_proving_shares_one_snapshot(
+    setup, monkeypatch
+):
+    roots = [setup.root, setup.tmp_path / "second", setup.tmp_path / "third"]
+    then = time.time() - 7200
+    for root in roots:
+        root.mkdir(exist_ok=True)
+        old = root / "tmpold"
+        old.mkdir()
+        os.utime(old, (then, then))
+    setup.write(
+        THREE_ROOTS.replace("{second}", roots[1].as_posix()).replace("{third}", roots[2].as_posix())
+    )
+    compiled, taken = [], []
+    compile_patterns, take = classes.compile_patterns, proof.ResidencySnapshot.take.__func__
+
+    def counting_compile(patterns):
+        compiled.append(list(patterns))
+        return compile_patterns(patterns)
+
+    def counting_take(cls):
+        taken.append(cls)
+        return take(cls)
+
+    monkeypatch.setattr(classes, "compile_patterns", counting_compile)
+    monkeypatch.setattr(proof.ResidencySnapshot, "take", classmethod(counting_take))
+
+    run_pass(setup.load(), "fast")
+
+    assert compiled == [["tmp*"], ["tmp-keep*"]]
+    assert len(taken) == 1 + len(roots)
+    assert not any((root / "tmpold").exists() for root in roots)
