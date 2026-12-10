@@ -388,6 +388,34 @@ def test_given_a_parent_exe_entry_and_a_child_started_after_the_window_then_the_
 
 
 @POSIX_ONLY
+def test_given_a_parent_exe_entry_and_a_child_started_before_its_parent_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    source(_helper_of(PARENT_PID, started=99.9), _user_manager(exe))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    _kept_for_the_helper(root, report)
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_and_a_child_with_another_name_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    other = FakeProcess(CHILD_PID, "other", uid=_user(), started=100.03, parent=PARENT_PID)
+    source(other, _user_manager(exe))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    _kept(root, report)
+    assert report["details"][0]["detail"] == (
+        f"pid {CHILD_PID} (other, unreadable); see [package] residency_unreadable_allow"
+    )
+
+
+@POSIX_ONLY
 def test_given_a_parent_exe_entry_at_a_user_writable_path_then_the_root_is_kept(
     setup, children, source
 ):
