@@ -130,6 +130,7 @@ def test_given_the_quarantined_entry_is_swapped_after_the_rename_then_it_is_refu
     survivors = []
 
     def swap(moved: Path):
+        moved = Path(os.path.realpath(moved))
         moved.rename(root / "original")
         moved.mkdir()
         (moved / "intruder.txt").write_text("i")
@@ -151,7 +152,7 @@ def test_given_a_new_file_appears_before_the_final_removal_then_it_survives(tmp_
     added = []
 
     def add_file(moved: Path):
-        late = moved / "sub" / "late.txt"
+        late = Path(os.path.realpath(moved)) / "sub" / "late.txt"
         late.write_text("late")
         added.append(late)
         return PROVED
@@ -173,6 +174,7 @@ def test_given_an_entry_swapped_inside_the_tree_before_removal_then_the_swapped_
     swapped = []
 
     def swap_entry(moved: Path):
+        moved = Path(os.path.realpath(moved))
         target = moved / "a.txt"
         target.rename(moved / "a.old")
         target.write_text("swapped-in")
@@ -265,7 +267,8 @@ def test_given_a_failed_reproof_after_quarantine_then_the_candidate_is_restored(
     seen = []
 
     def refuse_after_the_move(moved: Path):
-        seen.append((moved, victim.exists(), (moved / "a.txt").read_text()))
+        real = Path(os.path.realpath(moved))
+        seen.append((real, victim.exists(), (moved / "a.txt").read_text()))
         return refused("residency", "resident")
 
     outcome = delete.reclaim(_bound(victim, root), refuse_after_the_move, apply=True)
@@ -307,7 +310,7 @@ def test_given_an_entry_created_at_the_original_name_during_the_restore_then_it_
         _bound(victim, root), lambda _path: refused("residency", "resident"), apply=True
     )
 
-    assert len(pins) == 2, outcome.as_json()
+    assert len(pins) >= 2, outcome.as_json()
     assert outcome.action == "kept"
     assert outcome.proof.reason == "restore-target-exists"
     assert os.listdir(victim) == []
@@ -514,7 +517,7 @@ def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_w
 
     assert outcome.action == "kept"
     assert outcome.target == str(victim)
-    assert outcome.proof.reason == "changed-after-proof"
+    assert outcome.proof.reason == delete.HOLDER_MOVED
     moved = Path(outcome.moved_to)
     assert moved.parent == elsewhere
     assert (moved / "a.txt").read_text() == "a"
@@ -523,7 +526,7 @@ def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_w
     assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
 
 
-def test_given_the_holder_fails_its_check_after_the_move_then_moved_to_is_the_pinned_holder(
+def test_given_the_holder_fails_its_check_after_the_move_then_the_candidate_is_moved_back(
     tmp_path, monkeypatch
 ):
     root = tmp_path / "root"
@@ -534,7 +537,30 @@ def test_given_the_holder_fails_its_check_after_the_move_then_moved_to_is_the_pi
     outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
 
     assert outcome.action == "kept", outcome.as_json()
-    assert outcome.proof.reason == "changed-after-proof"
+    assert (outcome.proof.stage, outcome.proof.reason) == ("identity", delete.HOLDER_MOVED)
+    assert outcome.moved_to is None
+    assert (victim / "a.txt").read_text() == "a"
+    assert (victim / "sub" / "b.txt").read_text() == "b"
+
+
+def _restore_refused(*_args):
+    raise delete._Changed("restore-target-exists")
+
+
+def test_given_the_holder_fails_its_check_and_the_move_back_fails_then_moved_to_is_the_holder(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    monkeypatch.setattr(delete, "_holder_intact", lambda *_args: False)
+    monkeypatch.setattr(delete, "_restore", _restore_refused)
+
+    outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
+
+    assert outcome.action == "kept", outcome.as_json()
+    assert outcome.proof.reason == delete.HOLDER_MOVED
+    assert outcome.proof.detail == "restore-target-exists"
     moved = Path(outcome.moved_to)
     assert os.path.samefile(moved.parent.parent, root / delete.QUARANTINE_DIR)
     assert (moved / "a.txt").read_text() == "a"
@@ -552,6 +578,7 @@ def test_given_the_pinned_holder_path_cannot_be_read_then_moved_to_records_why(
         raise OSError(errno.EBADF, "unreadable")
 
     monkeypatch.setattr(delete, "_holder_intact", lambda *_args: False)
+    monkeypatch.setattr(delete, "_restore", _restore_refused)
     monkeypatch.setattr(delete, "_fd_path", unreadable)
     monkeypatch.setattr(delete, "_pin_path", unreadable)
 
@@ -559,6 +586,111 @@ def test_given_the_pinned_holder_path_cannot_be_read_then_moved_to_records_why(
 
     assert outcome.action == "kept"
     assert outcome.moved_to == f"unresolved:errno-{errno.EBADF}"
+
+
+def _fd_tree_only() -> None:
+    if not delete._dir_fd_supported():
+        pytest.skip("no dir_fd support: the path tree moves the candidate")
+
+
+def _holder_dir(root: Path) -> Path:
+    [holder] = [p for p in _quarantine_of(root).iterdir() if p.name.startswith("q-")]
+    return holder
+
+
+def _files_under(path: Path) -> list[str]:
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*") if p.is_file())
+
+
+def test_given_the_holder_moved_out_of_the_root_at_the_move_then_nothing_is_left_outside(
+    tmp_path, monkeypatch
+):
+    _fd_tree_only()
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = _outside(tmp_path)
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    rename_posix = delete._rename_posix
+    stolen = outside / "stolen"
+
+    def steal_holder_then_rename(src_dir, src_name, dst_dir, dst_name):
+        if src_name == victim.name and not stolen.exists():
+            holder = _holder_dir(root)
+            holder.rename(stolen)
+            os.symlink(stolen, holder, target_is_directory=True)
+        rename_posix(src_dir, src_name, dst_dir, dst_name)
+
+    monkeypatch.setattr(delete, "_rename_posix", steal_holder_then_rename)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert stolen.is_dir()
+    assert _files_under(outside) == ["keep.txt"]
+    assert outcome.action == "kept", outcome.as_json()
+    assert (outcome.proof.stage, outcome.proof.reason) == ("identity", delete.HOLDER_MOVED)
+    assert outcome.moved_to is None
+    assert (victim / "a.txt").read_text() == "a"
+    assert (victim / "sub" / "b.txt").read_text() == "b"
+
+
+def test_given_the_holder_moved_out_during_a_failed_reproof_then_moved_to_is_where_the_data_is(
+    tmp_path, monkeypatch
+):
+    _fd_tree_only()
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = _outside(tmp_path)
+    victim = _tree(root)
+    stolen = outside / "stolen"
+
+    def steal_holder_and_squat(_moved: Path):
+        holder = _holder_dir(root)
+        holder.rename(stolen)
+        os.symlink(stolen, holder, target_is_directory=True)
+        victim.mkdir()
+        return refused("residency", "resident")
+
+    outcome = delete.reclaim(_bound(victim, root), steal_holder_and_squat, apply=True)
+
+    assert outcome.action == "kept", outcome.as_json()
+    assert outcome.proof.reason == "restore-target-exists"
+    moved = Path(outcome.moved_to)
+    assert os.path.realpath(moved.parent) == os.path.realpath(stolen)
+    assert not moved.parent.is_symlink()
+    assert (moved / "a.txt").read_text() == "a"
+    assert (moved / "sub" / "b.txt").read_text() == "b"
+
+
+def test_given_a_decoy_swapped_in_at_the_holder_path_during_the_reproof_then_it_reads_the_held_tree(
+    tmp_path,
+):
+    if not (sys.platform.startswith("linux") and delete._dir_fd_supported()):
+        pytest.skip("Linux only: the re-proof reads the held tree through /proc/self/fd")
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    aside = root / "aside"
+    seen = []
+
+    def swap_decoy_in_and_back(moved: Path):
+        holder = _holder_dir(root)
+        [qname] = os.listdir(holder)
+        holder.rename(aside)
+        (holder / qname).mkdir(parents=True)
+        (holder / qname / "a.txt").write_text("decoy")
+        seen.append((moved / "a.txt").read_text())
+        os.unlink(holder / qname / "a.txt")
+        os.rmdir(holder / qname)
+        os.rmdir(holder)
+        aside.rename(holder)
+        return PROVED
+
+    outcome = delete.reclaim(_bound(victim, root), swap_decoy_in_and_back, apply=True)
+
+    assert seen == ["a"]
+    assert outcome.action == "removed", outcome.as_json()
+    assert not victim.exists()
 
 
 def test_given_more_kept_outcomes_than_the_detail_limit_then_a_moved_one_is_still_reported():

@@ -39,6 +39,7 @@ SHARING_RETRY_SECONDS = 0.2
 VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
 CHANGED = "changed-after-proof"
+HOLDER_MOVED = "holder-moved"
 HOLDER_UNVERIFIED = "holder-unverified"
 RENAME_DENIED = "rename-denied"
 RENAME_FAILED = "rename-failed"
@@ -378,6 +379,7 @@ class Containment:
     ok: bool
     reason: str = ""
     device: int | None = None
+    identity: Identity | None = None
 
 
 def _within(path: str, root: str) -> bool:
@@ -398,6 +400,7 @@ def check_containment(path: Path, root: Path) -> Containment:
     try:
         info = os.lstat(lexical)
         root_info = os.stat(real_root)
+        root_identity = path_identity(real_root)
     except FileNotFoundError:
         return Containment(False, "vanished")
     except OSError as error:
@@ -405,10 +408,10 @@ def check_containment(path: Path, root: Path) -> Containment:
     if stat.S_ISLNK(info.st_mode) or is_reparse(info):
         if not _within(os.path.realpath(lexical), real_root):
             return Containment(False, "symlink-out-of-root")
-        return Containment(True, "", root_info.st_dev)
+        return Containment(True, "", root_info.st_dev, root_identity)
     if info.st_dev != root_info.st_dev or os.path.ismount(lexical):
         return Containment(False, "mount-boundary")
-    return Containment(True, "", root_info.st_dev)
+    return Containment(True, "", root_info.st_dev, root_identity)
 
 
 class _Changed(Exception):
@@ -420,6 +423,9 @@ class _Changed(Exception):
 class _FdTree:
     def open_dir(self, parent: int, name: str) -> int:
         return os.open(name, _DIR_FLAGS, dir_fd=parent)
+
+    def mkdir(self, parent: int, name: str, mode: int) -> None:
+        os.mkdir(name, mode, dir_fd=parent)
 
     def open_path(self, path: str) -> int:
         return os.open(path, _DIR_FLAGS)
@@ -498,6 +504,9 @@ class _FdTree:
 class _PathTree:
     def open_dir(self, parent: str, name: str) -> str:
         return os.path.join(parent, name)
+
+    def mkdir(self, parent: str, name: str, mode: int) -> None:
+        os.mkdir(os.path.join(parent, name), mode)
 
     def open_path(self, path: str) -> str:
         return path
@@ -638,28 +647,25 @@ def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int)
     return freed
 
 
-def _open_quarantine(tree, real_root: str, device: int):
-    directory = os.path.join(real_root, QUARANTINE_DIR)
-    try:
-        os.mkdir(directory, QUARANTINE_MODE)
-    except FileExistsError:
-        pass
-    info = os.lstat(directory)
+def _open_quarantine(tree, root, device: int):
+    with contextlib.suppress(FileExistsError):
+        tree.mkdir(root, QUARANTINE_DIR, QUARANTINE_MODE)
+    info = tree.lstat(root, QUARANTINE_DIR)
     if not _is_dir(info) or info.st_dev != device:
         raise _Changed("quarantine-unusable")
     if hasattr(os, "getuid") and (
         info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != QUARANTINE_MODE
     ):
         raise _Changed("quarantine-unusable")
-    expected = path_identity(directory)
-    ref = tree.open_path(directory)
+    expected = tree.identity(root, QUARANTINE_DIR)
+    ref = tree.open_dir(root, QUARANTINE_DIR)
     try:
         if tree.ref_identity(ref) != expected:
             raise _Changed("quarantine-unusable")
     except BaseException:
         tree.close(ref)
         raise
-    return ref
+    return ref, expected
 
 
 def _kept(target: str, stage: str, reason: str, detail: str = "", moved_to=None) -> Outcome:
@@ -686,19 +692,22 @@ def reclaim(
     name = candidate.path.name
     qname = uuid.uuid4().hex
     real_root = os.path.realpath(candidate.root)
-    parent = quarantine = holder = None
+    parent = root = quarantine = holder = None
     try:
         parent = tree.open_path(str(candidate.path.parent))
         if tree.ref_identity(parent) != candidate.parent_identity:
             return _kept(target, "identity", CHANGED)
         if tree.identity(parent, name) != candidate.identity:
             return _kept(target, "identity", CHANGED)
-        quarantine = _open_quarantine(tree, real_root, contained.device)
+        root = tree.open_path(real_root)
+        if tree.ref_identity(root) != contained.identity:
+            return _kept(target, "identity", CHANGED)
+        quarantine, quarantined = _open_quarantine(tree, root, contained.device)
         holder, hname, held = tree.isolation(quarantine, HOLDER_PREFIX)
+        chain = ((root, QUARANTINE_DIR, quarantined), (quarantine, hname, held))
+        back = _Back(tree, holder, qname, parent, candidate, name, target)
         try:
-            intact, location = _move_to_holder(
-                tree, parent, name, candidate.identity, holder, held, qname
-            )
+            kept = _move_to_holder(back, held, chain)
         except _MoveRefused as refusal:
             _drop_holder(tree, quarantine, hname, held)
             return _kept(target, "quarantine", refusal.reason, refusal.detail)
@@ -708,23 +717,27 @@ def reclaim(
         except (_Changed, FileNotFoundError):
             _drop_holder(tree, quarantine, hname, held)
             raise
-        if not intact:
-            return _kept(target, "identity", CHANGED, moved_to=location)
+        if kept is not None:
+            return kept
         moved = Path(real_root) / QUARANTINE_DIR / hname / qname
         if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
-        proof = reprove(moved)
+        proof = _reprove_held(tree, holder, qname, candidate, moved, reprove)
         if not proof.proved:
             try:
                 _restore(tree, holder, qname, parent, candidate, name)
             except _MoveRefused as refusal:
-                return _kept(target, "quarantine", refusal.reason, refusal.detail, str(moved))
+                location = _held_location(tree, holder, held, qname)
+                return _kept(target, "quarantine", refusal.reason, refusal.detail, location)
             except _Changed as change:
-                return _kept(target, "identity", change.reason, moved_to=str(moved))
+                location = _held_location(tree, holder, held, qname)
+                return _kept(target, "identity", change.reason, moved_to=location)
             _drop_holder(tree, quarantine, hname, held)
             return Outcome(target, proof, "kept")
         if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
+        if not _holder_intact(tree, chain):
+            return back.run(lambda: _held_location(tree, holder, held, qname))
         inodes = _verify(tree, holder, qname, candidate.manifest, contained.device)
         freed = _remove(tree, holder, qname, candidate.manifest, contained.device)
         _drop_holder(tree, quarantine, hname, held)
@@ -740,17 +753,20 @@ def reclaim(
         reason = f"os-{getattr(error, 'winerror', None) or error.errno}"
         return Outcome(target, ProofResult(Verdict.ERROR, "remove", reason), "error")
     finally:
-        for ref in (parent, holder, quarantine):
+        for ref in (parent, holder, quarantine, root):
             if ref is not None:
                 tree.close(ref)
     return Outcome(target, proof, "removed", inodes, freed)
 
 
-def _holder_intact(tree, holder, held: Identity) -> bool:
+def _holder_intact(tree, chain) -> bool:
     try:
-        return tree.ref_identity(holder) == held
+        for parent, name, expected in chain:
+            if not _is_dir(tree.lstat(parent, name)) or tree.identity(parent, name) != expected:
+                return False
     except (_Changed, OSError):
         return False
+    return True
 
 
 def _pinned_location(tree, pin, qname: str) -> str:
@@ -760,15 +776,62 @@ def _pinned_location(tree, pin, qname: str) -> str:
         return f"unresolved:{_location_detail(error)}"
 
 
-def _move_to_holder(
-    tree, parent, name: str, identity: Identity, holder, held: Identity, qname: str
-) -> tuple[bool, str | None]:
-    pin = tree.pin(holder, held)
+def _held_location(tree, holder, held: Identity, qname: str) -> str:
     try:
-        tree.move_into(parent, name, identity, pin, qname)
-        if _holder_intact(tree, holder, held):
-            return True, None
-        return False, _pinned_location(tree, pin, qname)
+        pin = tree.pin(holder, held)
+    except _MoveRefused as refusal:
+        return f"unresolved:{refusal.reason}"
+    try:
+        return _pinned_location(tree, pin, qname)
+    finally:
+        tree.unpin(pin)
+
+
+def _held_path(tree, holder, qname: str, moved: Path) -> Path:
+    if not isinstance(tree, _FdTree):
+        return moved
+    if sys.platform.startswith("linux"):
+        return Path(f"/proc/self/fd/{holder}", qname)
+    return Path(_fd_path(holder), qname)
+
+
+def _reprove_held(tree, holder, qname: str, candidate: Candidate, moved: Path, reprove):
+    try:
+        where = _held_path(tree, holder, qname, moved)
+        if path_identity(where) != candidate.identity:
+            return refused("identity", CHANGED)
+    except OSError as error:
+        return replace(refused("quarantine", HOLDER_UNVERIFIED), detail=_location_detail(error))
+    return reprove(where)
+
+
+@dataclass(frozen=True)
+class _Back:
+    tree: object
+    holder: object
+    qname: str
+    parent: object
+    candidate: Candidate
+    name: str
+    target: str
+
+    def run(self, locate: Callable[[], str]) -> Outcome:
+        try:
+            _restore(self.tree, self.holder, self.qname, self.parent, self.candidate, self.name)
+        except (_MoveRefused, _Changed, OSError) as error:
+            detail = getattr(error, "reason", None) or _location_detail(error)
+            return _kept(self.target, "identity", HOLDER_MOVED, detail, locate())
+        return _kept(self.target, "identity", HOLDER_MOVED)
+
+
+def _move_to_holder(back: _Back, held: Identity, chain) -> Outcome | None:
+    tree = back.tree
+    pin = tree.pin(back.holder, held)
+    try:
+        tree.move_into(back.parent, back.name, back.candidate.identity, pin, back.qname)
+        if _holder_intact(tree, chain):
+            return None
+        return back.run(lambda: _pinned_location(tree, pin, back.qname))
     finally:
         tree.unpin(pin)
 

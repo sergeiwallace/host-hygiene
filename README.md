@@ -210,19 +210,32 @@ or through `Start-Process` on Windows.
 - The move into quarantine goes relative to the holder dir's open handle, never its path: a
   directory fd on POSIX, and on Windows a handle opened without delete sharing and passed as
   `RootDirectory` to `NtSetInformationFile(FileRenameInformation)` on the candidate's own
-  handle. A holder swapped for a link or junction cannot redirect the move out of the root.
+  handle. On Windows the open handle blocks delete sharing, so the holder cannot be moved or
+  replaced while the rename runs. On POSIX nothing stops another process of the same user
+  from moving the holder out of the root and putting a link at its path, and the move then
+  lands wherever the holder went. That is detected afterwards: once the move is done, and
+  again before anything is removed, each level is compared by name against its held handle
+  (the quarantine dir inside the root, the holder inside the quarantine dir). If a level
+  differs, the candidate is moved back to its original name in its held parent without
+  replacing anything and kept as `identity/holder-moved`. If that move back fails, it is kept
+  with `moved_to`, read from the held handle (`/proc/self/fd` on Linux, `F_GETPATH` on macOS,
+  `GetFinalPathNameByHandleW` on Windows), or `unresolved:<error>` when that cannot be read.
   Every refused move keeps the candidate in place and puts the OS error in the outcome's
   `detail` (the failing call and its errno, Windows error or NTSTATUS): a holder that cannot be
   opened and identity-checked is `quarantine/holder-unverified`, a denied move is
   `quarantine/rename-denied`, any other failed rename is `quarantine/rename-failed`, and a
-  candidate that vanished is `identity/vanished`. The holder is checked again after the move;
-  if that check fails, the kept outcome carries `moved_to`, the entry's actual location, or
-  `unresolved:<error>` when that location cannot be read. Every outcome with `moved_to` stays
-  in the class report's details.
+  candidate that vanished is `identity/vanished`. Every outcome with `moved_to` stays in the
+  class report's details.
+- The re-proof reads the quarantined entry through the holder's held fd on Linux
+  (`/proc/self/fd/<fd>/<name>`), so a tree swapped in at the holder's path while it runs is not
+  what it reads. On macOS it reads the path `F_GETPATH` returns for that fd, and on Windows the
+  holder's path. On those two a holder swapped and swapped back while the re-proof runs is not
+  detected; the removal itself still goes through the held handles and the manifest.
 - A failed re-proof moves the candidate back without replacing anything: `renameat2` with
   `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS, and a rename with
   `ReplaceIfExists` off on Windows. An entry created at the original name in the meantime
-  survives, and the candidate stays in quarantine with `identity/restore-target-exists`.
+  survives, and the candidate stays in quarantine with `identity/restore-target-exists` and a
+  `moved_to` read from the held handle.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
