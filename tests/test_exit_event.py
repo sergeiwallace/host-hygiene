@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
+import types
 
 import pytest
 from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
@@ -126,6 +128,46 @@ def test_given_a_sleep_that_wakes_before_the_wall_clock_then_the_event_still_rea
     assert code == 0
     assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
     assert not root.exists()
+
+
+class _CoarseClocks:
+    tick = 1 / 64
+
+    def __init__(self) -> None:
+        self.now = 0.0001
+        self.sleeps = 0
+
+    def _floor(self, value: float) -> float:
+        return math.floor(value / self.tick) * self.tick
+
+    def time(self) -> float:
+        return self._floor(self.now)
+
+    def monotonic(self) -> float:
+        return self._floor(self.now + self.tick - 0.0002)
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps += 1
+        assert self.sleeps < 100
+        self.now += max(seconds - 0.0003, 0.0)
+
+    def get_clock_info(self, _name: str):
+        return types.SimpleNamespace(resolution=self.tick)
+
+
+def test_given_coarse_out_of_phase_clocks_when_the_grace_is_waited_then_the_pass_sees_it_passed(
+    monkeypatch,
+):
+    clocks = _CoarseClocks()
+    monkeypatch.setattr(trigger, "time", clocks)
+    since = clocks.time()
+
+    grace = 1.0
+
+    trigger._wait_for_grace([{"ready": since + grace}], grace)
+
+    assert not clocks.time() - since < grace
+    assert clocks.now - 0.0001 <= grace + 3 * clocks.tick
 
 
 def test_given_an_owner_still_alive_then_the_event_neither_waits_nor_reaps(setup, children, capsys):
