@@ -65,7 +65,7 @@ state dir) and any name defined in a `[vars]` table.
 [package]
 apply = false               # false: plan only, never delete or signal
 state_dir = "auto"          # history, cursors, the event queue, the scheduler record
-event_budget_seconds = 60   # wall time one event may spend; later passes are deferred
+event_budget_seconds = 120  # time for an event's passes after its grace wait; >= term_seconds + 30
 delete_veto = []            # argv run with candidate paths on stdin; a printed path is kept
 scheduler = "native"        # native; hook only inside a profile, with a reason
 pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail
@@ -113,7 +113,21 @@ Class kinds:
 
 - `owner-root` removes a root created by `scratch-root` (or the pytest plugin) once its owner is
   dead for `grace_seconds`, nothing is resident in it, no file in it is locked, and every
-  process was visible.
+  process was visible. The grace clock starts at the first DEAD reading, taken either by a pass
+  or by an exit event that names the owner with `--pid` or `--path`. An exit event records that
+  reading at the event's time and waits until it is as old as the largest `grace_seconds` of the
+  `owner-root` and `owner-process` classes in the passes it runs, then runs them within
+  `event_budget_seconds`, so the wait never uses up the budget. When those passes finish inside
+  the budget, the exit itself reaps the root. The whole drain keeps one deadline, the grace wait
+  it actually took plus the budget (never more than the largest grace plus the budget), counted
+  from when it starts, including the rounds for events that arrive while it waits. Those events
+  return at once, and the drain waits out each one's grace inside that limit. An event that
+  names no owner still in its grace (`install`, `pressure`, `manual`) gets the budget alone.
+  When the deadline passes, events still queued stay queued and the passes not yet run are
+  recorded `deferred`, for the next event or fast pass. A process that dies with no event (a
+  crash, a kill) is reaped by a later fast pass once `grace_seconds` have passed since the pass
+  that first read it DEAD. `config check` refuses an `event_budget_seconds` below the largest
+  `term_seconds` of the evented `owner-process` classes plus 30 seconds.
 - `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
   runs as the same user, started after the owner (compared by start token), is still in the
   owner's session, and its `TMPDIR` (`TEMP` or `TMP` on Windows) equals the owner root. A
@@ -243,9 +257,10 @@ has its own rule:
   the entry. `name`/`root_parent` fails `config check`. The template has no Windows example:
   `svchost.exe`, for one, hosts per-user services and must not be listed.
 
-The template's macOS examples are exact paths measured on one Mac; agents under
-`/System/Library/` are left out because their paths vary. A host adds what its own `status`
-output names.
+The template's macOS examples are exact paths measured on one Mac with macOS 27, each checked
+as root-owned, not user-writable and SIP-restricted, with a realpath equal to the path. Paths
+under `/System/Library/` can move between macOS releases, so check each one on the host. A host
+adds what its own `status` output names.
 
 There is no directory-wide form: a trusted tree would also cover binaries nobody reviewed, such
 as a setuid tool started from inside an owner root.

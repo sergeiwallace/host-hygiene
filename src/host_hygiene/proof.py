@@ -78,10 +78,23 @@ def refused(stage: str, reason: str) -> ProofResult:
 
 Identity = tuple[int, int]
 DEFAULT_MANIFEST_LIMIT = 50000
+REPARSE_ATTRIBUTE = 0x400
 
 
 def identity_of(info: os.stat_result) -> Identity:
     return (info.st_dev, info.st_ino)
+
+
+def is_reparse(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & REPARSE_ATTRIBUTE)
+
+
+def real_dir(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not is_reparse(info)
+
+
+def _walks(entry: os.DirEntry[str]) -> bool:
+    return entry.is_dir(follow_symlinks=False) and real_dir(entry.stat(follow_symlinks=False))
 
 
 def path_identity(path: str | os.PathLike[str]) -> Identity:
@@ -124,7 +137,7 @@ def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candid
     except OSError:
         return None
     manifest = {own}
-    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+    if real_dir(info):
         stack = [str(candidate.path)]
         while stack:
             try:
@@ -139,7 +152,7 @@ def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candid
                     return None
                 if len(manifest) > limit:
                     return None
-                if stat.S_ISDIR(entry_info.st_mode) and not stat.S_ISLNK(entry_info.st_mode):
+                if real_dir(entry_info):
                     stack.append(entry.path)
     return Candidate(
         candidate.path,
@@ -574,7 +587,7 @@ def tree_files(path: Path, limit: int) -> list[Path] | None:
             return None
         for entry in entries:
             try:
-                if entry.is_dir(follow_symlinks=False):
+                if _walks(entry):
                     stack.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
                     found.append(Path(entry.path))
@@ -601,7 +614,7 @@ def tree_entries(path: Path, limit: int) -> list[Path] | None:
             if len(found) > limit:
                 return None
             try:
-                if entry.is_dir(follow_symlinks=False):
+                if _walks(entry):
                     stack.append(Path(entry.path))
             except OSError:
                 return None

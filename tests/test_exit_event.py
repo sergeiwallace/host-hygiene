@@ -1,0 +1,319 @@
+"""An exit event records the owner's death, waits out its grace and runs its passes in budget."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+
+import pytest
+from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
+
+from host_hygiene import owner, pytest_plugin, trigger
+from host_hygiene.cli import main
+
+GRACE = 1.0 * TIME_SCALE
+NO_BROKER_ON_MACOS = "macOS: no race-free process handle; signalling needs a broker"
+EXIT_PASS = """
+[[class]]
+name = "scratch"
+kind = "owner-root"
+roots = ["tmp"]
+grace_seconds = {grace}
+
+[[class]]
+name = "leftovers"
+kind = "owner-process"
+roots = ["tmp"]
+grace_seconds = {process_grace}
+term_seconds = {term}
+
+[[pass]]
+name = "fast"
+classes = ["leftovers", "scratch"]
+every_seconds = 300
+on = ["pytest-end", "session-end"]
+"""
+
+
+def _write(
+    setup,
+    *,
+    grace: float = GRACE,
+    process_grace: float = GRACE,
+    term: float = 1.0,
+    budget: float = BUDGET_SECONDS + 30,
+) -> None:
+    setup.write(EXIT_PASS.format(grace=grace, process_grace=process_grace, term=term))
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+
+
+ROOT_ONLY_PASS = """
+[[class]]
+name = "scratch"
+kind = "owner-root"
+roots = ["tmp"]
+grace_seconds = {grace}
+
+[[pass]]
+name = "fast"
+classes = ["scratch"]
+every_seconds = 300
+on = ["pytest-end"]
+"""
+
+
+def _pytest_root(setup, children):
+    process = children.start()
+    root = owner.create_root(
+        setup.root, label=pytest_plugin.LABEL, pid=process.pid, producer=pytest_plugin.PRODUCER
+    )
+    basetemp = root / pytest_plugin.BASETEMP
+    basetemp.mkdir()
+    (basetemp / "test_file.txt").write_text("left by a test")
+    return root, process
+
+
+def _event(capsys, setup, pid: int, kind: str = "pytest-end"):
+    started = time.monotonic()
+    code, value = cli_json(capsys, "event", kind, "--pid", str(pid), "--config", str(setup.file))
+    return code, value, time.monotonic() - started
+
+
+def _objects(text: str) -> list[dict]:
+    decoder = json.JSONDecoder()
+    found, index = [], 0
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        value, index = decoder.raw_decode(text, index)
+        found.append(value)
+    return found
+
+
+def test_given_a_pytest_end_event_alone_then_it_waits_out_the_grace_and_reaps_the_basetemp(
+    setup, children, capsys
+):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+    assert elapsed >= GRACE
+
+
+def test_given_a_sleep_that_wakes_before_the_wall_clock_then_the_event_still_reaps(
+    setup, children, capsys, monkeypatch
+):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+    sleep = time.sleep
+    monkeypatch.setattr(trigger.time, "sleep", lambda seconds: sleep(seconds * 0.8))
+
+    code, value, _ = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+
+
+def test_given_an_owner_still_alive_then_the_event_neither_waits_nor_reaps(setup, children, capsys):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+
+    code, value, _ = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert root.exists()
+    item = json.loads((setup.state / "events" / "done" / "pytest-end.json").read_text())
+    assert "ready" not in item
+
+
+def _claimed(setup) -> bool:
+    pending = setup.state / "events" / "pending"
+    return pending.is_dir() and not any(pending.iterdir())
+
+
+def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, children, capsys):
+    _write(setup)
+    first_root, first = _pytest_root(setup, children)
+    second_root, second = _pytest_root(setup, children)
+    children.stop(first)
+    children.stop(second)
+    codes = []
+    argv = ["event", "pytest-end", "--pid", str(first.pid), "--config", str(setup.file)]
+    worker = threading.Thread(target=lambda: codes.append(main(argv)))
+    worker.start()
+    deadline = time.monotonic() + 5 * TIME_SCALE
+    while not _claimed(setup) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(GRACE / 2)
+
+    code, value, _ = _event(capsys, setup, second.pid)
+    first_still_draining = worker.is_alive()
+    worker.join()
+
+    assert (code, value["reason"]) == (0, "worker-busy")
+    assert first_still_draining
+    drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
+    assert codes == [0]
+    assert len(drained) == 1
+    assert not first_root.exists()
+    assert not second_root.exists()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason=NO_BROKER_ON_MACOS)
+def test_given_an_owner_process_grace_longer_than_the_root_grace_then_the_event_still_reaps(
+    setup, children, capsys
+):
+    longer = 3 * GRACE
+    _write(setup, process_grace=longer)
+    root, process = _pytest_root(setup, children)
+    leftover = children.start(cwd=root, marker=root)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    leftover.wait(timeout=10)
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not alive(leftover)
+    assert not root.exists()
+    assert elapsed >= longer
+
+
+def test_given_an_event_budget_under_the_term_floor_then_config_check_refuses_it(setup, capsys):
+    _write(setup, term=10.0, budget=39.0)
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "event_budget_seconds" in err
+    assert "term_seconds" in err
+
+
+def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(setup, capsys):
+    _write(setup, term=10.0, budget=40.0)
+
+    code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 0
+
+
+def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_deadline(
+    setup, children, capsys
+):
+    grace, budget = 2 * GRACE, 0.5 * TIME_SCALE
+    setup.write(ROOT_ONLY_PASS.format(grace=grace))
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+    first_root, first = _pytest_root(setup, children)
+    third_root, third = _pytest_root(setup, children)
+    children.stop(first)
+    children.stop(third)
+    finished = []
+    argv = ["event", "pytest-end", "--pid", str(first.pid), "--config", str(setup.file)]
+    started = time.monotonic()
+    worker = threading.Thread(target=lambda: finished.append((main(argv), time.monotonic())))
+    worker.start()
+    while not _claimed(setup) and time.monotonic() < started + 5 * TIME_SCALE:
+        time.sleep(0.02)
+    time.sleep(max(0.0, started + 0.9 * grace - time.monotonic()))
+
+    code, value, _ = _event(capsys, setup, third.pid)
+    first_still_draining = worker.is_alive()
+    worker.join()
+
+    assert (code, value["reason"]) == (0, "worker-busy")
+    assert first_still_draining
+    exit_code, ended = finished[0]
+    assert exit_code == 0
+    assert ended - started < grace + budget + 0.5 * TIME_SCALE
+    assert not first_root.exists()
+    drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
+    ran_again = len(drained[0]["passes"]) == 2
+    pending = setup.state / "events" / "pending"
+    left_queued = pending.is_dir() and any(pending.iterdir())
+    deferred = trigger.read_deferred(setup.load()) == ["fast"]
+    assert not third_root.exists() or ran_again or left_queued or deferred
+    marks = json.loads((setup.state / "owner-dead-since.json").read_text())
+    assert any(key.startswith(f"{third.pid}:") for key in marks)
+
+
+SLOW_SECONDS = 0.4 * TIME_SCALE
+INSTALL_PASSES = 5
+
+
+def _budget_split_config(setup, *, grace: float, budget: float) -> None:
+    script = setup.script(
+        "slow.py",
+        f"""
+        import json, time
+        time.sleep({SLOW_SECONDS})
+        print(json.dumps({{"reclaimed": 0, "bytes_freed": 0, "refused": 0, "errors": []}}))
+        """,
+    )
+    exe = sys.executable.replace("\\", "/")
+    body = ROOT_ONLY_PASS.format(grace=grace)
+    for index in range(INSTALL_PASSES):
+        body += f"""
+[[class]]
+name = "slow{index}"
+kind = "command"
+run = ["{exe}", "{script}"]
+
+[[pass]]
+name = "install{index}"
+classes = ["slow{index}"]
+every_seconds = 300
+on = ["install"]
+"""
+    setup.write(body)
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+
+
+def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alone(setup, capsys):
+    budget = 1.0 * TIME_SCALE
+    _budget_split_config(setup, grace=3 * budget, budget=budget)
+
+    started = time.monotonic()
+    code, value = cli_json(capsys, "event", "install", "--config", str(setup.file))
+    elapsed = time.monotonic() - started
+
+    assert code == 0
+    outcomes = [p["outcome"] for p in value["passes"]]
+    assert len(outcomes) == INSTALL_PASSES
+    assert "deferred" in outcomes
+    assert set(outcomes) == {"completed", "deferred"}
+    assert elapsed < budget + SLOW_SECONDS + 0.5 * TIME_SCALE
+
+
+def test_given_a_named_owner_event_then_its_wait_is_added_to_the_budget(setup, children, capsys):
+    budget = 1.0 * TIME_SCALE
+    grace = 3 * budget
+    _budget_split_config(setup, grace=grace, budget=budget)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+    assert elapsed >= grace

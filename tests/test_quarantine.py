@@ -9,12 +9,13 @@ import types
 from pathlib import Path
 
 import pytest
-from conftest import OWNER_ROOT_PASS, toml_path
+from conftest import OWNER_ROOT_PASS, dead_owner_root, toml_path
 
 from host_hygiene import classes, delete, run
 from host_hygiene.run import run_pass
 
 GRACE = 86400
+WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
 AGE_PASS = """
 [[class]]
 name = "residue"
@@ -274,3 +275,76 @@ def test_given_a_sparse_file_when_a_pass_reaps_it_then_freed_bytes_count_allocat
     assert not victim.exists()
     report = next(c for c in result.classes if c["class"] == "residue")
     assert report["bytes_freed"] == allocated
+
+
+def _junction(link: Path, target: Path) -> None:
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
+
+
+def _outside(setup) -> Path:
+    outside = setup.tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    return outside
+
+
+@WINDOWS_ONLY
+def test_given_a_junction_as_a_quarantine_entry_then_nothing_outside_the_root_is_deleted(
+    setup, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    outside = _outside(setup)
+    _junction(_quarantine(setup.root) / "q-junction", outside)
+    _later(monkeypatch, GRACE + 60)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert sorted(os.listdir(outside)) == ["keep.txt"]
+    assert (outside / "keep.txt").read_text() == "keep"
+    report = _purge_report(result)
+    assert report["reclaimed"] + sum(report["refused"].values()) == 1
+
+
+@WINDOWS_ONLY
+def test_given_a_junction_inside_a_reaped_root_then_only_the_junction_is_removed(setup, children):
+    setup.write(OWNER_ROOT_PASS)
+    outside = _outside(setup)
+    root, owner_process = dead_owner_root(setup, children)
+    _junction(root / "link", outside)
+    children.stop(owner_process)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert not root.exists()
+    assert result.classes[0]["reclaimed"] == 1
+    assert sorted(os.listdir(outside)) == ["keep.txt"]
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+@WINDOWS_ONLY
+def test_given_the_quarantine_holder_swapped_for_a_junction_then_nothing_leaves_the_root(
+    setup, children, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    outside = _outside(setup)
+    root, owner_process = dead_owner_root(setup, children)
+    (root / "data.txt").write_text("data")
+    children.stop(owner_process)
+    real_isolation = delete._PathTree.isolation
+
+    def swapped(self, quarantine, prefix="iso"):
+        ref, name, identity = real_isolation(self, quarantine, prefix)
+        if prefix == delete.HOLDER_PREFIX:
+            os.rmdir(ref)
+            _junction(Path(ref), outside)
+        return ref, name, identity
+
+    monkeypatch.setattr(delete._PathTree, "isolation", swapped)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert sorted(os.listdir(outside)) == ["keep.txt"]
+    assert (root / "data.txt").read_text() == "data"
+    assert result.classes[0]["refused"] == {"identity/changed-after-proof": 1}

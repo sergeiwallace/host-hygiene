@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import os
 import sys
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +11,7 @@ from typing import Any
 from host_hygiene import delete, history, measure, policy, process, state
 from host_hygiene import proof as _proof
 from host_hygiene.classes import (
+    DEAD_SINCE_KEEP_SECONDS,
     AgeResidueClass,
     ClassReport,
     DeadSince,
@@ -31,11 +29,11 @@ from host_hygiene.proof import (
     refused,
     under_visibility,
 )
+from host_hygiene.state import single_flight
 
 HELD_EXIT = 75
 PRE_RUN_TIMEOUT_SECONDS = 300.0
 PRESSURE_STATE_FILE = "pressure-state.json"
-DEAD_SINCE_KEEP_SECONDS = 7 * 86400
 HISTORY_WINDOW_SECONDS = 3600
 PURGE_KINDS = ("owner-root", "age-residue")
 
@@ -82,55 +80,6 @@ class PassResult:
             "pressure": self.pressure,
             "residency_unknown": self.residency_unknown,
         }
-
-
-def _try_lock(descriptor: int) -> bool:
-    if sys.platform == "win32":
-        import msvcrt
-
-        try:
-            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
-    import fcntl
-
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
-
-
-def _unlock(descriptor: int) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(descriptor, fcntl.LOCK_UN)
-
-
-@contextlib.contextmanager
-def single_flight(path: Path, *, wait_seconds: float = 0.0) -> Iterator[bool]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    deadline = time.monotonic() + wait_seconds
-    try:
-        while not _try_lock(descriptor):
-            if time.monotonic() >= deadline:
-                yield False
-                return
-            time.sleep(0.02)
-        try:
-            yield True
-        finally:
-            _unlock(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _load_pressure_state(config: Config) -> dict[str, Any]:

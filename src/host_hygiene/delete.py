@@ -20,7 +20,9 @@ from host_hygiene.proof import (
     SharingViolation,
     Verdict,
     identity_of,
+    is_reparse,
     path_identity,
+    real_dir,
     refused,
 )
 
@@ -168,7 +170,7 @@ def check_containment(path: Path, root: Path) -> Containment:
         return Containment(False, "vanished")
     except OSError as error:
         return Containment(False, f"lstat-{error.errno}")
-    if stat.S_ISLNK(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or is_reparse(info):
         if not _within(os.path.realpath(lexical), real_root):
             return Containment(False, "symlink-out-of-root")
         return Containment(True, "", root_info.st_dev)
@@ -213,7 +215,7 @@ class _FdTree:
     def rename(self, src: int, src_name: str, dst: int, dst_name: str) -> None:
         os.rename(src_name, dst_name, src_dir_fd=src, dst_dir_fd=dst)
 
-    def isolation(self, quarantine: int, prefix: str = "iso") -> tuple[int, str]:
+    def isolation(self, quarantine: int, prefix: str = "iso") -> tuple[int, str, Identity]:
         name = f"{prefix}-{uuid.uuid4().hex}"
         os.mkdir(name, 0o700, dir_fd=quarantine)
         expected = identity_of(os.lstat(name, dir_fd=quarantine))
@@ -221,7 +223,7 @@ class _FdTree:
         if self.ref_identity(ref) != expected:
             os.close(ref)
             raise _Changed()
-        return ref, name
+        return ref, name, expected
 
     def remove_isolated(self, isolation: int, name: str, expected: Identity, is_dir: bool) -> int:
         info = os.lstat(name, dir_fd=isolation)
@@ -235,9 +237,6 @@ class _FdTree:
             return 0
         os.unlink(name, dir_fd=isolation)
         return allocated_bytes(info)
-
-    def remove_empty(self, parent: int, name: str) -> None:
-        os.rmdir(name, dir_fd=parent)
 
     def close(self, ref: int) -> None:
         os.close(ref)
@@ -280,14 +279,11 @@ class _PathTree:
     def rename(self, src: str, src_name: str, dst: str, dst_name: str) -> None:
         os.rename(os.path.join(src, src_name), os.path.join(dst, dst_name))
 
-    def isolation(self, quarantine: str, prefix: str = "iso") -> tuple[str, str]:
+    def isolation(self, quarantine: str, prefix: str = "iso") -> tuple[str, str, Identity]:
         name = f"{prefix}-{uuid.uuid4().hex}"
         path = os.path.join(quarantine, name)
         os.mkdir(path, 0o700)
-        return path, name
-
-    def remove_empty(self, parent: str, name: str) -> None:
-        os.rmdir(os.path.join(parent, name))
+        return path, name, self.ref_identity(path)
 
     def close(self, ref: str) -> None:
         return None
@@ -299,7 +295,7 @@ def allocated_bytes(info: os.stat_result) -> int:
 
 
 def _is_dir(info: os.stat_result) -> bool:
-    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+    return real_dir(info)
 
 
 def _entry(tree, parent, name: str, manifest: frozenset[Identity], device: int):
@@ -348,12 +344,12 @@ def _isolated_remove(
 
 def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int) -> int:
     if isinstance(tree, _FdTree):
-        iso, iso_name = tree.isolation(parent)
+        iso, iso_name, iso_identity = tree.isolation(parent)
         try:
             freed = _isolated_remove(tree, parent, name, manifest, device, iso)
         finally:
             tree.close(iso)
-        os.rmdir(iso_name, dir_fd=parent)
+        tree.delete(parent, iso_name, iso_identity, True)
         return freed
     info, identity = _entry(tree, parent, name, manifest, device)
     freed = 0 if _is_dir(info) else allocated_bytes(info)
@@ -425,11 +421,13 @@ def reclaim(
         if tree.identity(parent, name) != candidate.identity:
             return _kept(target, "identity", CHANGED)
         quarantine = _open_quarantine(tree, real_root, contained.device)
-        holder, hname = tree.isolation(quarantine, HOLDER_PREFIX)
+        holder, hname, held = tree.isolation(quarantine, HOLDER_PREFIX)
+        if tree.ref_identity(holder) != held:
+            raise _Changed()
         try:
             tree.rename(parent, name, holder, qname)
         except PermissionError:
-            _drop_holder(tree, quarantine, hname)
+            _drop_holder(tree, quarantine, hname, held)
             return _kept(target, "quarantine", "rename-denied")
         moved = Path(real_root) / QUARANTINE_DIR / hname / qname
         if tree.identity(holder, qname) != candidate.identity:
@@ -437,13 +435,13 @@ def reclaim(
         proof = reprove(moved)
         if not proof.proved:
             _restore(tree, holder, qname, parent, name)
-            _drop_holder(tree, quarantine, hname)
+            _drop_holder(tree, quarantine, hname, held)
             return Outcome(target, proof, "kept")
         if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
         inodes = _verify(tree, holder, qname, candidate.manifest, contained.device)
         freed = _remove(tree, holder, qname, candidate.manifest, contained.device)
-        _drop_holder(tree, quarantine, hname)
+        _drop_holder(tree, quarantine, hname, held)
     except _Changed as change:
         return _kept(target, "identity", change.reason)
     except FileNotFoundError:
@@ -462,10 +460,10 @@ def reclaim(
     return Outcome(target, proof, "removed", inodes, freed)
 
 
-def _drop_holder(tree, quarantine, hname: str) -> None:
+def _drop_holder(tree, quarantine, hname: str, held: Identity) -> None:
     try:
-        tree.remove_empty(quarantine, hname)
-    except OSError:
+        tree.delete(quarantine, hname, held, True)
+    except (_Changed, OSError):
         return
 
 

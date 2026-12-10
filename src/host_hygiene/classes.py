@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import stat
 import sys
 import time
 from collections import Counter
@@ -31,6 +30,7 @@ from host_hygiene.proof import (
     Unreadable,
     Visibility,
     flock_state,
+    real_dir,
     refused,
     tree_entries,
     unreadable_cause,
@@ -38,6 +38,10 @@ from host_hygiene.proof import (
 
 RESERVED_PREFIX = ".host-hygiene"
 DEAD_SINCE_FILE = "owner-dead-since.json"
+DEAD_SINCE_LOCK = "owner-dead-since.lock"
+DEAD_SINCE_WAIT_SECONDS = 2.0
+DEAD_SINCE_KEEP_SECONDS = 7 * 86400
+OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 
@@ -63,7 +67,56 @@ class DeadSince:
         return self.marks.setdefault(key, now)
 
     def save(self, keep_after: float) -> None:
-        state.write_json(self.path, {k: v for k, v in self.marks.items() if v >= keep_after})
+        lock = self.path.with_name(DEAD_SINCE_LOCK)
+        with state.single_flight(lock, wait_seconds=DEAD_SINCE_WAIT_SECONDS):
+            merged = DeadSince.load(self.path.parent).marks
+            for key, value in self.marks.items():
+                merged[key] = min(value, merged.get(key, value))
+            state.write_json(self.path, {k: v for k, v in merged.items() if v >= keep_after})
+
+
+def exit_owner_classes(config: Config, kind: str | None = None) -> list[ClassConfig]:
+    names = {
+        name
+        for item in config.passes.values()
+        if (kind in item.on if kind is not None else bool(item.on))
+        for name in item.classes
+    }
+    return [
+        config.classes[name]
+        for name in sorted(names)
+        if name in config.classes and config.classes[name].kind in OWNER_KINDS
+    ]
+
+
+def record_exit(
+    config: Config, *, kind: str, pid: int | None, path: str | None, instant: float
+) -> float | None:
+    owners = exit_owner_classes(config, kind)
+    if not owners or (pid is None and path is None):
+        return None
+    wait = max(klass.grace_seconds for klass in owners)
+    named = None if path is None else os.path.normcase(os.path.abspath(path))
+    roots = sorted({root for klass in owners for root in _root_paths(klass, config)})
+    dead_since = DeadSince.load(config.package.state_dir)
+    ready = None
+    for root in roots:
+        for entry in _entries(root):
+            if not _is_owner_root(entry):
+                continue
+            record = owner.read_record(Path(entry.path))
+            if record is None:
+                continue
+            by_path = named is not None and os.path.normcase(entry.path) == named
+            if not by_path and record.pid != pid:
+                continue
+            if owner.liveness(record) is not owner.Liveness.DEAD:
+                continue
+            since = dead_since.mark(record, instant)
+            ready = max(ready or 0.0, since + wait)
+    if ready is not None:
+        dead_since.save(instant - DEAD_SINCE_KEEP_SECONDS)
+    return ready
 
 
 @dataclass
@@ -168,8 +221,10 @@ def _entries(root: Path) -> list[os.DirEntry[str]]:
 
 def _is_owner_root(entry: os.DirEntry[str]) -> bool:
     try:
-        return entry.is_dir(follow_symlinks=False) and os.path.isfile(
-            os.path.join(entry.path, owner.OWNER_FILE)
+        return (
+            entry.is_dir(follow_symlinks=False)
+            and real_dir(entry.stat(follow_symlinks=False))
+            and os.path.isfile(os.path.join(entry.path, owner.OWNER_FILE))
         )
     except OSError:
         return False
@@ -203,7 +258,7 @@ class QuarantinePurge:
         for root in self.roots:
             directory = root / QUARANTINE_DIR
             try:
-                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                if not real_dir(os.lstat(directory)):
                     continue
                 entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
             except OSError:
@@ -301,10 +356,11 @@ class OwnerRootClass:
 
 def _newest_mtime(path: Path) -> float | None:
     try:
-        newest = os.lstat(path).st_mtime
+        info = os.lstat(path)
     except OSError:
         return None
-    if os.path.isdir(path) and not os.path.islink(path):
+    newest = info.st_mtime
+    if real_dir(info):
         entries = tree_entries(path, AGE_ENTRY_LIMIT)
         if entries is None:
             return None
