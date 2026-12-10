@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from host_hygiene import delete, history, measure, policy, process, state
+from host_hygiene import proof as _proof
 from host_hygiene.classes import (
     AgeResidueClass,
     ClassReport,
@@ -27,7 +28,6 @@ from host_hygiene.proof import (
     Visibility,
     bind,
     refused,
-    scan_visibility,
     under_visibility,
 )
 
@@ -389,7 +389,7 @@ def run_pass(
             return record(config, result)
         now = time.time()
         readings, result.volumes, result.pressure = _measure(config, now)
-        seen = visibility if visibility is not None else scan_visibility()
+        seen = visibility if visibility is not None else _proof.scan_visibility()
         result.visibility = seen.as_json()
         dead_since = DeadSince.load(config.package.state_dir)
         ctx = RunContext(config, now, seen, dry_run, dead_since, readings, deadline)
