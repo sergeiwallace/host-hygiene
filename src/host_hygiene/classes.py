@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import stat
 import sys
 import time
 from collections import Counter
@@ -31,6 +30,7 @@ from host_hygiene.proof import (
     Unreadable,
     Visibility,
     flock_state,
+    real_dir,
     refused,
     tree_entries,
     unreadable_cause,
@@ -206,8 +206,10 @@ def _entries(root: Path) -> list[os.DirEntry[str]]:
 
 def _is_owner_root(entry: os.DirEntry[str]) -> bool:
     try:
-        return entry.is_dir(follow_symlinks=False) and os.path.isfile(
-            os.path.join(entry.path, owner.OWNER_FILE)
+        return (
+            entry.is_dir(follow_symlinks=False)
+            and real_dir(entry.stat(follow_symlinks=False))
+            and os.path.isfile(os.path.join(entry.path, owner.OWNER_FILE))
         )
     except OSError:
         return False
@@ -241,7 +243,7 @@ class QuarantinePurge:
         for root in self.roots:
             directory = root / QUARANTINE_DIR
             try:
-                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                if not real_dir(os.lstat(directory)):
                     continue
                 entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
             except OSError:
@@ -339,10 +341,11 @@ class OwnerRootClass:
 
 def _newest_mtime(path: Path) -> float | None:
     try:
-        newest = os.lstat(path).st_mtime
+        info = os.lstat(path)
     except OSError:
         return None
-    if os.path.isdir(path) and not os.path.islink(path):
+    newest = info.st_mtime
+    if real_dir(info):
         entries = tree_entries(path, AGE_ENTRY_LIMIT)
         if entries is None:
             return None
