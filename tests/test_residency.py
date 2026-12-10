@@ -319,6 +319,148 @@ def test_given_a_parent_missing_from_the_snapshot_then_the_root_is_kept(setup, c
     _kept(root, report)
 
 
+class ReadableProcess(FakeProcess):
+    def cwd(self) -> str:
+        return os.sep
+
+    def open_files(self) -> list:
+        return []
+
+
+START_WINDOW = 0.5
+
+
+def _parent_exe_entry(parent_exe: str, window: float = START_WINDOW) -> str:
+    path = Path(parent_exe).as_posix()
+    return f'[{{ name = "helper", parent_exe = "{path}", started_within_seconds = {window} }}]'
+
+
+def _user_manager(exe: str, *, pid: int = PARENT_PID, started: float = 100.0):
+    return ReadableProcess(pid, "systemd", uid=_user(), started=started, parent=7, exe=exe)
+
+
+def _helper_of(parent_pid: int, *, started: float = 100.03):
+    return FakeProcess(CHILD_PID, "helper", uid=_user(), started=started, parent=parent_pid)
+
+
+def _kept_for_the_helper(root, report) -> None:
+    _kept(root, report)
+    assert report["details"][0]["detail"] == (
+        f"pid {CHILD_PID} (helper, unreadable); see [package] residency_unreadable_allow"
+    )
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_and_a_child_started_in_the_window_then_the_root_is_reaped(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    source(_helper_of(PARENT_PID), _user_manager(exe))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    assert not root.exists()
+    assert report["reclaimed"] == 1
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_and_a_parent_with_another_exe_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    source(_helper_of(PARENT_PID), _user_manager(_sibling(exe)))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    _kept_for_the_helper(root, report)
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_and_a_child_started_after_the_window_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    source(_helper_of(PARENT_PID, started=100.0 + START_WINDOW + 0.1), _user_manager(exe))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    _kept_for_the_helper(root, report)
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_at_a_user_writable_path_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = setup.tmp_path / "manager"
+    exe.write_text("#!/bin/sh\n")
+    source(_helper_of(PARENT_PID), _user_manager(str(exe)))
+
+    root, report = _run(setup, children, _parent_exe_entry(str(exe)))
+
+    _kept_for_the_helper(root, report)
+
+
+@POSIX_ONLY
+def test_given_a_parent_exe_entry_and_pid_1_as_the_parent_then_the_root_is_kept(
+    setup, children, source
+):
+    exe = _root_owned_exe()
+    source(_helper_of(1), FakeProcess(1, "systemd", uid=0, started=100.0, exe=exe))
+
+    root, report = _run(setup, children, _parent_exe_entry(exe))
+
+    _kept_for_the_helper(root, report)
+
+
+@pytest.mark.parametrize(
+    "allow",
+    [
+        '[{ name = "helper", parent_exe = "/usr/bin/x", started_within_seconds = 11 }]',
+        '[{ name = "helper", parent_exe = "/usr/bin/x", started_within_seconds = -1 }]',
+        '[{ name = "helper", parent_exe = "/usr/bin/x", started_within_seconds = "1" }]',
+        '[{ name = "helper", parent_exe = "bin/x", started_within_seconds = 1 }]',
+        '[{ name = "helper", parent_exe = "/usr/bin/x" }]',
+    ],
+)
+def test_given_a_malformed_parent_exe_entry_when_checked_then_config_check_refuses_it(
+    setup, capsys, allow
+):
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {allow}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "residency_unreadable_allow[0]" in err
+
+
+@POSIX_ONLY
+def test_given_parent_exe_entries_at_the_window_bounds_when_checked_then_config_check_accepts(
+    setup, capsys
+):
+    entries = (
+        '[{ name = "a", parent_exe = "/usr/bin/x", started_within_seconds = 0 },'
+        ' { name = "b", parent_exe = "/usr/bin/x", started_within_seconds = 10 }]'
+    )
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {entries}")
+
+    code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 0
+
+
+@WINDOWS_ONLY
+def test_given_a_parent_exe_entry_on_windows_when_checked_then_config_check_refuses_it(
+    setup, capsys
+):
+    entry = '[{ name = "helper", parent_exe = "C:/x.exe", started_within_seconds = 1 }]'
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {entry}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "the name and parent_exe form is POSIX only" in err
+
+
 @pytest.mark.parametrize(
     "allow",
     ['["sshd"]', '[{ name = "sshd" }]', '[{ exe = "/usr/sbin/x", name = "x" }]', "[{ cmd = 1 }]"],

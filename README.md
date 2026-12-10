@@ -237,12 +237,13 @@ under a reap root, and a matching process is then ignored for every root. Measur
 processes `status` names on the host first, and list only those you have checked, each by
 exact path. An OS update that adds a new agent does not get trusted silently: it shows up in
 `status` as a named unreadable process until you add it. The default is empty, and an entry
-takes one of two forms:
+takes one of three forms:
 
 ```toml
 residency_unreadable_allow = [
   { exe = "/usr/libexec/lsd" },
   { name = "sshd", root_parent = "sshd" },
+  { name = "(sd-pam)", parent_exe = "/usr/lib/systemd/systemd", started_within_seconds = 2 },
 ]
 ```
 
@@ -253,16 +254,29 @@ residency_unreadable_allow = [
   1) runs as root, has the `root_parent` name, and started before the process, read from the
   same process table. This form exists because a non-dumpable process hides its executable
   too.
+- `name` with `parent_exe` and `started_within_seconds` matches when the process has that name;
+  its parent (never pid 1) has a readable executable that resolves to exactly `parent_exe`, a
+  path owned by root and not writable by the running user (on macOS also SIP-restricted); and
+  the process started no more than `started_within_seconds` after its parent, both start times
+  read from the same process table. It covers a same-user helper whose parent is not root. The
+  systemd user manager's PAM helper, `(sd-pam)`, is one: it runs as the user, is non-dumpable,
+  so its executable and open files are unreadable, and its parent is `systemd --user`, started
+  from a readable root-owned `/usr/lib/systemd/systemd` a fraction of a second earlier. Neither
+  other form can match it, so without an entry it keeps every root on such a host. The start
+  window matters because the name alone proves nothing: any later same-user process started
+  under the same manager could rename itself and turn off dumping, and only its late start
+  tells it apart. `config check` accepts a window from 0 to 10 seconds and an absolute
+  `parent_exe`; measure the gap on the host and keep the window small.
 
-A bare name, a `name` without `root_parent`, or any other key fails `config check`. Each OS
-has its own rule:
+A bare name, a `name` alone, or any other key fails `config check`. Each OS has its own rule:
 
-- Linux: both forms. `exe` needs a root-owned file the user cannot write.
-- macOS: both forms. `exe` also needs the SIP `restricted` flag on the file.
+- Linux: all three forms. `exe` and `parent_exe` need a root-owned file the user cannot write.
+- macOS: all three forms. `exe` and `parent_exe` also need the SIP `restricted` flag on the file.
 - Windows: only `exe`. The file must be owned by SYSTEM, Administrators or TrustedInstaller,
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
-  the entry. `name`/`root_parent` fails `config check`. The template has no Windows example:
-  `svchost.exe`, for one, hosts per-user services and must not be listed.
+  the entry. `name`/`root_parent` and `name`/`parent_exe` fail `config check`. The template
+  has no Windows example: `svchost.exe`, for one, hosts per-user services and must not be
+  listed.
 
 The template's macOS examples are exact paths measured on one Mac with macOS 27, each checked
 as root-owned, not user-writable and SIP-restricted, with a realpath equal to the path. Paths

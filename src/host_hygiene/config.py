@@ -228,7 +228,12 @@ def default_path() -> Path:
     return Path(platformdirs.user_config_dir("host-hygiene", appauthor=False)) / "host-hygiene.toml"
 
 
-ALLOW_FORMS = '{ exe = "/abs/path" } or { name = "x", root_parent = "y" }'
+ALLOW_FORMS = (
+    '{ exe = "/abs/path" }, { name = "x", root_parent = "y" } or '
+    '{ name = "x", parent_exe = "/abs/path", started_within_seconds = N }'
+)
+ALLOW_STRING_KEYS = {"exe", "name", "root_parent", "parent_exe"}
+START_WINDOW_LIMIT_SECONDS = 10
 
 
 def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, ...]:
@@ -236,6 +241,7 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
     if not isinstance(value, list):
         check.add(f"{where} must be a list of tables, each {ALLOW_FORMS}")
         return ()
+    flavour = ntpath if platform == "windows" else posixpath
     entries = []
     for index, item in enumerate(value):
         at = f"{where}[{index}]"
@@ -243,10 +249,10 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
             check.add(f"{at} must be a table, {ALLOW_FORMS}; a bare name is not accepted")
             continue
         keys = set(item)
-        if not all(isinstance(v, str) and v.strip() for v in item.values()):
-            check.add(f"{at}: every value must be a non-empty string")
+        strings = [item[key] for key in keys & ALLOW_STRING_KEYS]
+        if not all(isinstance(v, str) and v.strip() for v in strings):
+            check.add(f"{at}: every name and path must be a non-empty string")
         elif keys == {"exe"}:
-            flavour = ntpath if platform == "windows" else posixpath
             if not flavour.isabs(item["exe"]):
                 check.add(f"{at}: exe must be an absolute path")
             else:
@@ -256,6 +262,25 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
                 check.add(f"{at}: the name and root_parent form is POSIX only")
             else:
                 entries.append(AllowEntry(name=item["name"], root_parent=item["root_parent"]))
+        elif keys == {"name", "parent_exe", "started_within_seconds"}:
+            window = item["started_within_seconds"]
+            if platform == "windows":
+                check.add(f"{at}: the name and parent_exe form is POSIX only")
+            elif not flavour.isabs(item["parent_exe"]):
+                check.add(f"{at}: parent_exe must be an absolute path")
+            elif not _number(window) or not 0 <= window <= START_WINDOW_LIMIT_SECONDS:
+                check.add(
+                    f"{at}: started_within_seconds must be a number from 0 to "
+                    f"{START_WINDOW_LIMIT_SECONDS}"
+                )
+            else:
+                entries.append(
+                    AllowEntry(
+                        name=item["name"],
+                        parent_exe=os.path.normpath(item["parent_exe"]),
+                        started_within_seconds=float(window),
+                    )
+                )
         else:
             check.add(f"{at} has keys {sorted(keys)}; it must be exactly {ALLOW_FORMS}")
     return tuple(entries)
