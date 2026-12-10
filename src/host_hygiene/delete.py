@@ -27,6 +27,7 @@ from host_hygiene.proof import (
 QUARANTINE_DIR = ".host-hygiene-quarantine"
 QUARANTINE_MODE = 0o700
 BLOCK_BYTES = 512
+HOLDER_PREFIX = "q"
 SHARING_RETRY_SECONDS = 0.2
 VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
@@ -212,8 +213,8 @@ class _FdTree:
     def rename(self, src: int, src_name: str, dst: int, dst_name: str) -> None:
         os.rename(src_name, dst_name, src_dir_fd=src, dst_dir_fd=dst)
 
-    def isolation(self, quarantine: int) -> tuple[int, str]:
-        name = f"iso-{uuid.uuid4().hex}"
+    def isolation(self, quarantine: int, prefix: str = "iso") -> tuple[int, str]:
+        name = f"{prefix}-{uuid.uuid4().hex}"
         os.mkdir(name, 0o700, dir_fd=quarantine)
         expected = identity_of(os.lstat(name, dir_fd=quarantine))
         ref = self.open_dir(quarantine, name)
@@ -234,6 +235,9 @@ class _FdTree:
             return 0
         os.unlink(name, dir_fd=isolation)
         return allocated_bytes(info)
+
+    def remove_empty(self, parent: int, name: str) -> None:
+        os.rmdir(name, dir_fd=parent)
 
     def close(self, ref: int) -> None:
         os.close(ref)
@@ -275,6 +279,15 @@ class _PathTree:
 
     def rename(self, src: str, src_name: str, dst: str, dst_name: str) -> None:
         os.rename(os.path.join(src, src_name), os.path.join(dst, dst_name))
+
+    def isolation(self, quarantine: str, prefix: str = "iso") -> tuple[str, str]:
+        name = f"{prefix}-{uuid.uuid4().hex}"
+        path = os.path.join(quarantine, name)
+        os.mkdir(path, 0o700)
+        return path, name
+
+    def remove_empty(self, parent: str, name: str) -> None:
+        os.rmdir(os.path.join(parent, name))
 
     def close(self, ref: str) -> None:
         return None
@@ -404,7 +417,7 @@ def reclaim(
     name = candidate.path.name
     qname = uuid.uuid4().hex
     real_root = os.path.realpath(candidate.root)
-    parent = quarantine = None
+    parent = quarantine = holder = None
     try:
         parent = tree.open_path(str(candidate.path.parent))
         if tree.ref_identity(parent) != candidate.parent_identity:
@@ -412,21 +425,25 @@ def reclaim(
         if tree.identity(parent, name) != candidate.identity:
             return _kept(target, "identity", CHANGED)
         quarantine = _open_quarantine(tree, real_root, contained.device)
+        holder, hname = tree.isolation(quarantine, HOLDER_PREFIX)
         try:
-            tree.rename(parent, name, quarantine, qname)
+            tree.rename(parent, name, holder, qname)
         except PermissionError:
+            _drop_holder(tree, quarantine, hname)
             return _kept(target, "quarantine", "rename-denied")
-        moved = Path(real_root) / QUARANTINE_DIR / qname
-        if tree.identity(quarantine, qname) != candidate.identity:
+        moved = Path(real_root) / QUARANTINE_DIR / hname / qname
+        if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
         proof = reprove(moved)
         if not proof.proved:
-            _restore(tree, quarantine, qname, parent, name)
+            _restore(tree, holder, qname, parent, name)
+            _drop_holder(tree, quarantine, hname)
             return Outcome(target, proof, "kept")
-        if tree.identity(quarantine, qname) != candidate.identity:
+        if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
-        inodes = _verify(tree, quarantine, qname, candidate.manifest, contained.device)
-        freed = _remove(tree, quarantine, qname, candidate.manifest, contained.device)
+        inodes = _verify(tree, holder, qname, candidate.manifest, contained.device)
+        freed = _remove(tree, holder, qname, candidate.manifest, contained.device)
+        _drop_holder(tree, quarantine, hname)
     except _Changed as change:
         return _kept(target, "identity", change.reason)
     except FileNotFoundError:
@@ -439,10 +456,17 @@ def reclaim(
         reason = f"os-{getattr(error, 'winerror', None) or error.errno}"
         return Outcome(target, ProofResult(Verdict.ERROR, "remove", reason), "error")
     finally:
-        for ref in (parent, quarantine):
+        for ref in (parent, holder, quarantine):
             if ref is not None:
                 tree.close(ref)
     return Outcome(target, proof, "removed", inodes, freed)
+
+
+def _drop_holder(tree, quarantine, hname: str) -> None:
+    try:
+        tree.remove_empty(quarantine, hname)
+    except OSError:
+        return
 
 
 def _restore(tree, quarantine, qname: str, parent, name: str) -> None:
