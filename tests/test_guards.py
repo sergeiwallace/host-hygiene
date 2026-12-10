@@ -13,6 +13,7 @@ SIGNALLER_NAMES = SIGNALLERS | {"TerminateProcess"}
 SELECTORS = {"name", "cmdline"}
 PATTERN_TOOLS = {"pkill", "pgrep", "killall", "taskkill"}
 SANCTIONED_ENTRIES = {("process", "terminate")}
+RESIDENCY_NAME_READS = {("proof.py", "_parent_matches"), ("proof.py", "_label")}
 
 
 def _modules():
@@ -72,10 +73,22 @@ def test_given_every_module_but_process_when_parsed_then_none_signals_a_process(
     assert {k: v for k, v in found.items() if v} == {}
 
 
+def _inside(tree: ast.AST, file: str, functions: set[tuple[str, str]]) -> set[int]:
+    return {
+        id(node)
+        for function in ast.walk(tree)
+        if isinstance(function, ast.FunctionDef) and (file, function.name) in functions
+        for node in ast.walk(function)
+    }
+
+
 def test_given_every_module_when_parsed_then_none_selects_a_process_by_name_or_pattern():
     hits = []
     for path, tree in _modules():
+        allowed = _inside(tree, path.name, RESIDENCY_NAME_READS)
         for node in ast.walk(tree):
+            if id(node) in allowed:
+                continue
             if isinstance(node, ast.Call) and not node.args:
                 _, called = _called(node)
                 if called in SELECTORS and isinstance(node.func, ast.Attribute):

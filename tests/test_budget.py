@@ -134,9 +134,9 @@ def test_given_three_roots_then_patterns_compile_once_and_proving_shares_one_sna
         compiled.append(list(patterns))
         return compile_patterns(patterns)
 
-    def counting_take(cls):
-        taken.append(cls)
-        return take(cls)
+    def counting_take(cls, **kwargs):
+        taken.append(kwargs)
+        return take(cls, **kwargs)
 
     monkeypatch.setattr(classes, "compile_patterns", counting_compile)
     monkeypatch.setattr(proof.ResidencySnapshot, "take", classmethod(counting_take))

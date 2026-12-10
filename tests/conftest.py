@@ -9,10 +9,11 @@ import sys
 import textwrap
 from pathlib import Path
 
+import psutil
 import pytest
 
 from host_hygiene import config as hh_config
-from host_hygiene import owner
+from host_hygiene import owner, proof
 
 CHILD = textwrap.dedent(
     """
@@ -85,6 +86,16 @@ def alive(child: subprocess.Popen) -> bool:
 
 def toml_path(path: Path) -> str:
     return Path(path).as_posix()
+
+
+def _own_tree() -> list[psutil.Process]:
+    me = psutil.Process()
+    return [me, *me.children(recursive=True)]
+
+
+@pytest.fixture(autouse=True)
+def own_process_tree(monkeypatch):
+    monkeypatch.setattr(proof, "PROCESS_SOURCE", _own_tree)
 
 
 class Setup:
