@@ -45,7 +45,7 @@ def test_given_a_live_owner_when_a_fast_pass_runs_then_the_root_is_kept(setup, c
 
 
 def test_given_an_owner_dead_within_grace_when_a_pass_runs_then_the_root_is_kept(setup, children):
-    setup.write(OWNER_ROOT_PASS.replace("grace_seconds = 0", "grace_seconds = 100"))
+    setup.write(OWNER_ROOT_PASS.replace("grace_seconds = 0", "grace_seconds = 3600"))
     root, owner_process = dead_owner_root(setup, children)
     children.stop(owner_process)
 

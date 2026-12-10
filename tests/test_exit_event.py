@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 
 import pytest
-from conftest import BUDGET_SECONDS, TIME_SCALE, cli_json, run_cli
+from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
 
 from host_hygiene import owner, pytest_plugin
 from host_hygiene.cli import main
 
 GRACE = 1.0 * TIME_SCALE
+NO_BROKER_ON_MACOS = "macOS: no race-free process handle; signalling needs a broker"
 EXIT_PASS = """
 [[class]]
 name = "scratch"
@@ -20,16 +22,30 @@ kind = "owner-root"
 roots = ["tmp"]
 grace_seconds = {grace}
 
+[[class]]
+name = "leftovers"
+kind = "owner-process"
+roots = ["tmp"]
+grace_seconds = {process_grace}
+term_seconds = {term}
+
 [[pass]]
 name = "fast"
-classes = ["scratch"]
+classes = ["leftovers", "scratch"]
 every_seconds = 300
 on = ["pytest-end", "session-end"]
 """
 
 
-def _write(setup, *, grace: float = GRACE, budget: float = BUDGET_SECONDS) -> None:
-    setup.write(EXIT_PASS.format(grace=grace))
+def _write(
+    setup,
+    *,
+    grace: float = GRACE,
+    process_grace: float = GRACE,
+    term: float = 1.0,
+    budget: float = BUDGET_SECONDS + 30,
+) -> None:
+    setup.write(EXIT_PASS.format(grace=grace, process_grace=process_grace, term=term))
     text = setup.file.read_text().replace(
         "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
     )
@@ -125,21 +141,38 @@ def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, 
     assert not second_root.exists()
 
 
-@pytest.mark.parametrize("over", [0.0, 1.0])
-def test_given_an_event_budget_at_or_under_the_grace_then_config_check_refuses_it(
-    setup, capsys, over
+@pytest.mark.skipif(sys.platform == "darwin", reason=NO_BROKER_ON_MACOS)
+def test_given_an_owner_process_grace_longer_than_the_root_grace_then_the_event_still_reaps(
+    setup, children, capsys
 ):
-    _write(setup, grace=BUDGET_SECONDS + over, budget=BUDGET_SECONDS)
+    longer = 3 * GRACE
+    _write(setup, process_grace=longer)
+    root, process = _pytest_root(setup, children)
+    leftover = children.start(cwd=root, marker=root)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    leftover.wait(timeout=10)
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not alive(leftover)
+    assert not root.exists()
+    assert elapsed >= longer
+
+
+def test_given_an_event_budget_under_the_term_floor_then_config_check_refuses_it(setup, capsys):
+    _write(setup, term=10.0, budget=39.0)
 
     code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
     assert code == 2
     assert "event_budget_seconds" in err
-    assert "grace_seconds" in err
+    assert "term_seconds" in err
 
 
-def test_given_a_budget_over_the_grace_then_config_check_accepts_it(setup, capsys):
-    _write(setup)
+def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(setup, capsys):
+    _write(setup, term=10.0, budget=40.0)
 
     code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
