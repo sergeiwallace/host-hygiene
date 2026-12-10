@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from host_hygiene.schedule import PassSpec, render
+from host_hygiene.schedule.native import PassSpec, render
 
 GOLDEN = Path(__file__).parent / "golden"
 EXPECTED_FILES = {

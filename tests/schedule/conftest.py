@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from host_hygiene.schedule import CommandResult, PassSpec, set_runner
+from host_hygiene.schedule.native import CommandResult, PassSpec, set_runner
 
 PYTHON = "/opt/example/bin/python3"
 CONFIG = "/srv/example config/host-hygiene.toml"
@@ -69,3 +70,63 @@ def runner() -> Iterator[RecordingRunner]:
         yield recording
     finally:
         set_runner(previous)
+
+
+FAKE_CRONTAB = """#!/bin/sh
+store="$HOST_HYGIENE_TEST_CRONTAB"
+echo "$*" >> "$store.calls"
+if [ -n "$HOST_HYGIENE_TEST_CRONTAB_FAIL" ]; then
+  echo "$HOST_HYGIENE_TEST_CRONTAB_FAIL" >&2
+  exit 1
+fi
+case "$1" in
+  -l)
+    if [ -f "$store" ]; then cat "$store"; exit 0; fi
+    echo "no crontab for example-user" >&2
+    exit 1
+    ;;
+  -) cat > "$store" ;;
+  *) exit 2 ;;
+esac
+"""
+
+
+@dataclass
+class FakeCrontab:
+    store: Path
+    bin_dir: Path
+
+    def calls(self) -> list[str]:
+        calls = self.store.with_name(self.store.name + ".calls")
+        return calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+    def content(self) -> bytes:
+        return self.store.read_bytes() if self.store.exists() else b""
+
+
+@pytest.fixture
+def fake_crontab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeCrontab:
+    if os.name == "nt":
+        pytest.skip("cron is not used on Windows")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "crontab"
+    executable.write_text(FAKE_CRONTAB, encoding="utf-8")
+    executable.chmod(0o755)
+    store = tmp_path / "crontab-store"
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]))
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB", str(store))
+    monkeypatch.delenv("HOST_HYGIENE_TEST_CRONTAB_FAIL", raising=False)
+    return FakeCrontab(store, bin_dir)
+
+
+@pytest.fixture
+def isolated_crontab(request: pytest.FixtureRequest) -> FakeCrontab | None:
+    return None if os.name == "nt" else request.getfixturevalue("fake_crontab")
+
+
+@pytest.fixture
+def no_crontab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))

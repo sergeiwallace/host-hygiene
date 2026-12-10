@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from host_hygiene.schedule import install
+from host_hygiene.schedule.native import install
 
 
 def _user_bus_reason() -> str:

@@ -8,7 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from host_hygiene.schedule import CommandResult, PassSpec, install, kick, remove, render, status
+from host_hygiene.schedule.native import (
+    CommandResult,
+    PassSpec,
+    install,
+    kick,
+    remove,
+    render,
+    status,
+)
 
 
 def _uid() -> int:
