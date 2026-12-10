@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import stat
 import sys
+from ctypes import wintypes
 from pathlib import Path
 
 import pytest
 from conftest import OWNER_ROOT_PASS, dead_owner_root
 
-from host_hygiene import delete
-from host_hygiene.proof import PROVED, Candidate, SharingViolation, bind, path_identity
+from host_hygiene import classes, delete
+from host_hygiene.proof import (
+    PROVED,
+    Candidate,
+    Outcome,
+    SharingViolation,
+    bind,
+    path_identity,
+    refused,
+)
 from host_hygiene.run import run_pass
 
 
@@ -244,18 +254,66 @@ def test_given_a_tree_over_the_manifest_bound_when_bound_then_the_proof_is_unkno
     assert bind(Candidate(victim, root, "test"), limit=2) is None
 
 
+def _quarantine_of(root: Path) -> Path:
+    return Path(os.path.realpath(root)) / delete.QUARANTINE_DIR
+
+
 def test_given_a_failed_reproof_after_quarantine_then_the_candidate_is_restored(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
     victim = _tree(root)
-    from host_hygiene.proof import refused
+    seen = []
+
+    def refuse_after_the_move(moved: Path):
+        seen.append((moved, victim.exists(), (moved / "a.txt").read_text()))
+        return refused("residency", "resident")
+
+    outcome = delete.reclaim(_bound(victim, root), refuse_after_the_move, apply=True)
+
+    assert len(seen) == 1, outcome.as_json()
+    [(moved, left_in_place, content)] = seen
+    assert moved.parent.parent == _quarantine_of(root)
+    assert (left_in_place, content) == (False, "a")
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "resident"
+    assert (victim / "a.txt").read_text() == "a"
+    assert (victim / "sub" / "b.txt").read_text() == "b"
+    assert os.listdir(_quarantine_of(root)) == []
+
+
+def _tree_class():
+    return delete._FdTree if delete._dir_fd_supported() else delete._PathTree
+
+
+def test_given_an_entry_created_at_the_original_name_during_the_restore_then_it_survives(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    tree_class = _tree_class()
+    real_pin = tree_class.pin
+    pins = []
+
+    def squat_then_pin(self, ref, expected):
+        pins.append(ref)
+        if len(pins) == 2:
+            victim.mkdir()
+        return real_pin(self, ref, expected)
+
+    monkeypatch.setattr(tree_class, "pin", squat_then_pin)
 
     outcome = delete.reclaim(
         _bound(victim, root), lambda _path: refused("residency", "resident"), apply=True
     )
 
+    assert len(pins) == 2, outcome.as_json()
     assert outcome.action == "kept"
-    assert (victim / "a.txt").exists()
+    assert outcome.proof.reason == "restore-target-exists"
+    assert os.listdir(victim) == []
+    moved = Path(outcome.moved_to)
+    assert (moved / "a.txt").read_text() == "a"
+    assert (moved / "sub" / "b.txt").read_text() == "b"
 
 
 def _veto_config(setup, script: str) -> None:
@@ -399,16 +457,16 @@ def test_given_the_holder_swapped_for_a_link_before_the_rename_then_nothing_leav
     rename_into = delete._rename_into
     swapped = []
 
-    def swap_holder_then_rename(src_path, expected, pin, name):
+    def swap_holder_then_rename(src_path, expected, pin, name, **kwargs):
         if Path(src_path) == victim:
-            holder = Path(delete._PathTree().pin_path(pin) or "")
+            holder = Path(delete._PathTree().pin_path(pin))
             try:
                 os.rmdir(holder)
                 _directory_link(holder, outside)
                 swapped.append(holder)
             except OSError:
                 pass
-        rename_into(src_path, expected, pin, name)
+        rename_into(src_path, expected, pin, name, **kwargs)
 
     monkeypatch.setattr(delete, "_rename_into", swap_holder_then_rename)
 
@@ -416,14 +474,17 @@ def test_given_the_holder_swapped_for_a_link_before_the_rename_then_nothing_leav
 
     assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
     assert (outside / "keep.txt").read_text() == "keep"
-    if outcome.action == "kept":
+    if sys.platform == "win32":
+        assert not swapped
+        assert outcome.action == "removed", outcome.as_json()
+        assert not victim.exists()
+    else:
+        assert swapped
+        assert outcome.action == "kept"
         assert outcome.proof.reason == delete.HOLDER_UNVERIFIED
+        assert outcome.proof.detail == f"rename:errno-{errno.ENOENT}"
         assert (victim / "a.txt").read_text() == "a"
         assert (victim / "sub" / "b.txt").read_text() == "b"
-    else:
-        assert outcome.action == "removed"
-        assert not swapped
-    assert sys.platform == "win32" or swapped
 
 
 def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_where_it_went(
@@ -440,8 +501,8 @@ def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_w
     rename_into = delete._rename_into
     elsewhere = root / delete.QUARANTINE_DIR / "q-elsewhere"
 
-    def rename_then_move_holder(src_path, expected, pin, name):
-        rename_into(src_path, expected, pin, name)
+    def rename_then_move_holder(src_path, expected, pin, name, **kwargs):
+        rename_into(src_path, expected, pin, name, **kwargs)
         if Path(src_path) == victim:
             holder = Path(delete._PathTree().pin_path(pin))
             holder.rename(elsewhere)
@@ -462,33 +523,178 @@ def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_w
     assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
 
 
-class _FakeKernel32:
-    def __init__(self, result: int) -> None:
-        self.result = result
+def test_given_the_holder_fails_its_check_after_the_move_then_moved_to_is_the_pinned_holder(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    monkeypatch.setattr(delete, "_holder_intact", lambda *_args: False)
+
+    outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
+
+    assert outcome.action == "kept", outcome.as_json()
+    assert outcome.proof.reason == "changed-after-proof"
+    moved = Path(outcome.moved_to)
+    assert os.path.samefile(moved.parent.parent, root / delete.QUARANTINE_DIR)
+    assert (moved / "a.txt").read_text() == "a"
+    assert outcome.as_json()["moved_to"] == outcome.moved_to
+
+
+def test_given_the_pinned_holder_path_cannot_be_read_then_moved_to_records_why(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+
+    def unreadable(_pin):
+        raise OSError(errno.EBADF, "unreadable")
+
+    monkeypatch.setattr(delete, "_holder_intact", lambda *_args: False)
+    monkeypatch.setattr(delete, "_fd_path", unreadable)
+    monkeypatch.setattr(delete, "_pin_path", unreadable)
+
+    outcome = delete.reclaim(_bound(victim, root), _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.moved_to == f"unresolved:errno-{errno.EBADF}"
+
+
+def test_given_more_kept_outcomes_than_the_detail_limit_then_a_moved_one_is_still_reported():
+    report = classes.ClassReport("residue", "age-residue")
+    for index in range(classes.DETAIL_LIMIT):
+        report.record(Outcome(f"kept-{index}", refused("identity", "changed"), "kept"))
+    report.record(Outcome("moved", refused("identity", "changed"), "kept", moved_to="q/x"))
+
+    details = report.as_json()["details"]
+
+    assert [detail.get("moved_to") for detail in details if "moved_to" in detail] == ["q/x"]
+
+
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_given_a_candidate_that_vanishes_at_the_move_then_it_is_kept_as_vanished_with_no_holder(
+    tmp_path, monkeypatch, dir_fd
+):
+    if dir_fd and not delete._dir_fd_supported():
+        pytest.skip("no dir_fd support: the path tree moves the candidate")
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    gone = tmp_path / "gone"
+    if not dir_fd:
+        monkeypatch.setattr(delete, "_dir_fd_supported", lambda: False)
+    hook = "_open_for_delete" if sys.platform == "win32" else "_rename_posix"
+    real = getattr(delete, hook)
+
+    def vanish_then_call(*args):
+        if victim.exists():
+            victim.rename(gone)
+        return real(*args)
+
+    monkeypatch.setattr(delete, hook, vanish_then_call)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "vanished"
+    assert (gone / "a.txt").read_text() == "a"
+    assert os.listdir(_quarantine_of(root)) == []
+
+
+_STATUS_INVALID_PARAMETER = 0xC000000D - (1 << 32)
+_STATUS_OBJECT_NAME_COLLISION = 0xC0000035 - (1 << 32)
+
+
+class _FakeNtdll:
+    def __init__(self, status: int) -> None:
+        self.status = status
         self.calls = []
 
-    def SetFileInformationByHandle(self, handle, info_class, info, size):
+    def NtSetInformationFile(self, handle, io_status, info, size, info_class):
         self.calls.append((handle, info_class, info._obj, size))
-        return self.result
+        return self.status
+
+    def RtlNtStatusToDosError(self, status):
+        return {_STATUS_INVALID_PARAMETER: 87, _STATUS_OBJECT_NAME_COLLISION: 183}[status]
 
 
 def test_given_a_holder_handle_when_renamed_by_handle_then_the_call_is_relative_to_that_handle():
-    kernel32 = _FakeKernel32(1)
+    ntdll = _FakeNtdll(0)
 
-    delete._rename_by_handle(kernel32, 11, 22, "0123abcd")
+    delete._rename_by_handle(ntdll, 11, 22, "0123abcd")
 
-    [(handle, info_class, info, size)] = kernel32.calls
-    assert (handle, info_class) == (11, delete._FILE_RENAME_INFO)
+    [(handle, info_class, info, size)] = ntdll.calls
+    assert (handle, info_class) == (11, delete._FILE_RENAME_INFORMATION)
     assert (info.Flags, info.RootDirectory, info.FileName) == (0, 22, "0123abcd")
-    assert info.FileNameLength == 8 * ctypes.sizeof(ctypes.c_wchar)
+    assert info.FileNameLength == 8 * ctypes.sizeof(wintypes.WCHAR)
     assert size == ctypes.sizeof(info)
 
 
-def test_given_the_rename_by_handle_fails_when_called_then_the_holder_is_unverified():
-    kernel32 = _FakeKernel32(0)
+def test_given_the_rename_by_handle_fails_when_called_then_the_status_and_error_are_recorded():
+    with pytest.raises(delete._MoveRefused) as refusal:
+        delete._rename_by_handle(_FakeNtdll(_STATUS_INVALID_PARAMETER), 11, 22, "0123abcd")
 
-    with pytest.raises(delete._HolderUnverified):
-        delete._rename_by_handle(kernel32, 11, 22, "0123abcd")
+    assert refusal.value.reason == delete.RENAME_FAILED
+    assert refusal.value.detail == "NtSetInformationFile:winerror-87:ntstatus-0xc000000d"
+
+
+def test_given_the_rename_target_exists_when_renamed_by_handle_then_it_is_not_replaced():
+    with pytest.raises(FileExistsError):
+        delete._rename_by_handle(_FakeNtdll(_STATUS_OBJECT_NAME_COLLISION), 11, 22, "0123abcd")
+
+
+def _windows_only() -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows only: the handle rename runs there")
+
+
+def test_given_windows_when_the_rename_info_is_built_then_it_has_the_native_layout():
+    _windows_only()
+    info = delete._rename_info(22, "0123abcd")
+    layout = type(info)
+    pointer = ctypes.sizeof(ctypes.c_void_p)
+    name_at = 2 * pointer + 4
+
+    offsets = [layout.Flags.offset, layout.RootDirectory.offset, layout.FileNameLength.offset]
+    raw = ctypes.string_at(ctypes.addressof(info), ctypes.sizeof(info))
+
+    assert offsets + [layout.FileName.offset] == [0, pointer, 2 * pointer, name_at]
+    assert ctypes.sizeof(info) == -(-(name_at + 18) // pointer) * pointer
+    assert int.from_bytes(raw[pointer : 2 * pointer], "little") == 22
+    assert int.from_bytes(raw[2 * pointer : name_at], "little") == 16
+    assert raw[name_at : name_at + 18] == "0123abcd\0".encode("utf-16-le")
+
+
+def test_given_windows_when_a_proved_tree_is_reclaimed_then_the_real_handle_rename_moves_it_first(
+    tmp_path, monkeypatch
+):
+    _windows_only()
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    renamed, seen = [], []
+    real_rename = delete._rename_by_handle
+
+    def recording(ntdll, source, holder, name):
+        real_rename(ntdll, source, holder, name)
+        renamed.append(name)
+
+    def reprove(moved: Path):
+        seen.append((moved.name, victim.exists(), (moved / "a.txt").read_text()))
+        return PROVED
+
+    monkeypatch.setattr(delete, "_rename_by_handle", recording)
+
+    outcome = delete.reclaim(_bound(victim, root), reprove, apply=True)
+
+    assert outcome.action == "removed", outcome.as_json()
+    [(name, left_in_place, content)] = seen
+    assert renamed == [name]
+    assert (left_in_place, content) == (False, "a")
+    assert not victim.exists()
+    assert os.listdir(_quarantine_of(root)) == []
 
 
 def test_given_a_read_only_file_in_a_proved_tree_when_reclaimed_then_it_is_removed(tmp_path):

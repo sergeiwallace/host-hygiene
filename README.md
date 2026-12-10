@@ -209,12 +209,20 @@ or through `Start-Process` on Windows.
   the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
 - The move into quarantine goes relative to the holder dir's open handle, never its path: a
   directory fd on POSIX, and on Windows a handle opened without delete sharing and passed as
-  `RootDirectory` to `SetFileInformationByHandle(FileRenameInfo)` on the candidate's own handle.
-  A holder swapped for a link or junction cannot redirect the move out of the root. A holder
-  that cannot be opened and identity-checked, or a rename call that fails, keeps the candidate
-  in place with `quarantine/holder-unverified`; a candidate that cannot be opened for the move,
-  or a POSIX rename denied by permissions, is kept with `quarantine/rename-denied`. The holder is checked again after the move; if
-  that check fails, the kept outcome carries `moved_to`, the entry's actual location.
+  `RootDirectory` to `NtSetInformationFile(FileRenameInformation)` on the candidate's own
+  handle. A holder swapped for a link or junction cannot redirect the move out of the root.
+  Every refused move keeps the candidate in place and puts the OS error in the outcome's
+  `detail` (the failing call and its errno, Windows error or NTSTATUS): a holder that cannot be
+  opened and identity-checked is `quarantine/holder-unverified`, a denied move is
+  `quarantine/rename-denied`, any other failed rename is `quarantine/rename-failed`, and a
+  candidate that vanished is `identity/vanished`. The holder is checked again after the move;
+  if that check fails, the kept outcome carries `moved_to`, the entry's actual location, or
+  `unresolved:<error>` when that location cannot be read. Every outcome with `moved_to` stays
+  in the class report's details.
+- A failed re-proof moves the candidate back without replacing anything: `renameat2` with
+  `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS, and a rename with
+  `ReplaceIfExists` off on Windows. An entry created at the original name in the meantime
+  survives, and the candidate stays in quarantine with `identity/restore-target-exists`.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.

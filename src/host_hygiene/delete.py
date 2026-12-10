@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
 import stat
 import sys
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from ctypes import wintypes
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NoReturn
 
 from host_hygiene import process
 from host_hygiene.proof import (
@@ -37,37 +40,107 @@ VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
 CHANGED = "changed-after-proof"
 HOLDER_UNVERIFIED = "holder-unverified"
-_FILE_RENAME_INFO = 3
+RENAME_DENIED = "rename-denied"
+RENAME_FAILED = "rename-failed"
+_FILE_RENAME_INFORMATION = 10
+_ALREADY_EXISTS = (80, 183)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
-class _HolderUnverified(Exception):
-    pass
+class _MoveRefused(Exception):
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(reason, detail)
+        self.reason = reason
+        self.detail = detail
+
+
+class _HolderUnverified(_MoveRefused):
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(HOLDER_UNVERIFIED, detail)
+
+
+class _IoStatusBlock(ctypes.Structure):
+    _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
 
 
 def _rename_info(root, name: str) -> ctypes.Structure:
     class _RenameInfo(ctypes.Structure):
         _fields_ = [
-            ("Flags", ctypes.c_ulong),
-            ("RootDirectory", ctypes.c_void_p),
-            ("FileNameLength", ctypes.c_ulong),
-            ("FileName", ctypes.c_wchar * (len(name) + 1)),
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * (len(name) + 1)),
         ]
 
-    return _RenameInfo(0, root, len(name) * ctypes.sizeof(ctypes.c_wchar), name)
+    return _RenameInfo(0, root, len(name) * ctypes.sizeof(wintypes.WCHAR), name)
 
 
-def _rename_by_handle(kernel32, source, root, name: str) -> None:
+def _rename_by_handle(ntdll, source, root, name: str) -> None:
     info = _rename_info(root, name)
-    if not kernel32.SetFileInformationByHandle(
-        source, _FILE_RENAME_INFO, ctypes.byref(info), ctypes.sizeof(info)
-    ):
-        raise _HolderUnverified()
+    status = ntdll.NtSetInformationFile(
+        source,
+        ctypes.byref(_IoStatusBlock()),
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+        _FILE_RENAME_INFORMATION,
+    )
+    if status >= 0:
+        return
+    code = ntdll.RtlNtStatusToDosError(status)
+    detail = f"NtSetInformationFile:winerror-{code}:ntstatus-0x{status & 0xFFFFFFFF:08x}"
+    if code in _ALREADY_EXISTS:
+        raise FileExistsError(errno.EEXIST, detail)
+    raise _MoveRefused(RENAME_FAILED, detail)
+
+
+def _missing(name: str, dir_fd: int | None = None) -> bool:
+    try:
+        os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _raise_refusal(error: OSError, call: str, src_name: str, src_dir: int | None) -> NoReturn:
+    detail = f"{call}:errno-{error.errno}"
+    if isinstance(error, FileNotFoundError):
+        if _missing(src_name, src_dir):
+            raise error
+        raise _HolderUnverified(detail) from error
+    if isinstance(error, PermissionError):
+        raise _MoveRefused(RENAME_DENIED, detail) from error
+    raise _MoveRefused(RENAME_FAILED, detail) from error
+
+
+def _rename_posix(src_dir: int | None, src_name: str, dst_dir: int, dst_name: str) -> None:
+    try:
+        os.rename(src_name, dst_name, src_dir_fd=src_dir, dst_dir_fd=dst_dir)
+    except OSError as error:
+        _raise_refusal(error, "rename", src_name, src_dir)
+
+
+def _rename_exclusive(src_dir: int | None, src_name: str, dst_dir: int, dst_name: str) -> None:
+    if sys.platform == "darwin":
+        call, flag, cwd = "renameatx_np", 0x4, -2
+    else:
+        call, flag, cwd = "renameat2", 0x1, -100
+    function = getattr(ctypes.CDLL(None, use_errno=True), call, None)
+    if function is None:
+        raise _MoveRefused(RENAME_FAILED, f"{call}:unavailable")
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p] * 2 + [ctypes.c_uint]
+    function.restype = ctypes.c_int
+    source = cwd if src_dir is None else src_dir
+    if function(source, os.fsencode(src_name), dst_dir, os.fsencode(dst_name), flag) == 0:
+        return
+    code = ctypes.get_errno()
+    if code == errno.EEXIST:
+        raise FileExistsError(code, f"{call}:errno-{code}")
+    _raise_refusal(OSError(code, os.strerror(code)), call, src_name, src_dir)
 
 
 if sys.platform == "win32":
-    from ctypes import wintypes
-
     from host_hygiene.proof import (
         _INVALID_HANDLE,
         _ByHandleFileInformation,
@@ -103,7 +176,7 @@ if sys.platform == "win32":
     _ATTRIBUTE_DIRECTORY = 0x10
     _ATTRIBUTE_NORMAL = 0x80
     _ATTRIBUTE_REPARSE = 0x400
-    _PIN_ACCESS = 0x0002 | 0x0004 | 0x0020 | _FILE_READ_ATTRIBUTES
+    _PIN_ACCESS = 0x0020 | _FILE_READ_ATTRIBUTES
     _SHARE_NO_DELETE = 0x1 | 0x2
     _OPEN_EXISTING = 3
     _PIN_FLAGS = 0x00200000 | 0x02000000
@@ -164,43 +237,72 @@ if sys.platform == "win32":
         finally:
             kernel32.CloseHandle(handle)
 
+    def _win_detail(call: str) -> str:
+        return f"{call}:winerror-{ctypes.get_last_error()}"
+
+    def _ntdll():
+        library = ctypes.WinDLL("ntdll")
+        library.NtSetInformationFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_int,
+        ]
+        library.NtSetInformationFile.restype = wintypes.LONG
+        library.RtlNtStatusToDosError.argtypes = [wintypes.LONG]
+        library.RtlNtStatusToDosError.restype = wintypes.ULONG
+        return library
+
     def _open_pin(path: str):
         kernel32 = _file_kernel32()
         handle = kernel32.CreateFileW(
             path, _PIN_ACCESS, _SHARE_NO_DELETE, None, _OPEN_EXISTING, _PIN_FLAGS, None
         )
         if handle in (None, _INVALID_HANDLE):
-            raise _HolderUnverified()
+            raise _HolderUnverified(_win_detail("CreateFileW"))
         return handle
 
     def _pin_identity(pin) -> Identity:
         kernel32 = _file_kernel32()
         info = _ByHandleFileInformation()
         if not kernel32.GetFileInformationByHandle(pin, ctypes.byref(info)):
-            raise _HolderUnverified()
+            raise _HolderUnverified(_win_detail("GetFileInformationByHandle"))
         attributes = info.dwFileAttributes
         if attributes & _ATTRIBUTE_REPARSE or not attributes & _ATTRIBUTE_DIRECTORY:
-            raise _HolderUnverified()
+            raise _HolderUnverified(f"attributes-0x{attributes:x}")
         return (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
 
-    def _rename_into(src_path: str, expected: Identity, pin, name: str) -> None:
+    def _rename_into(
+        src_path: str, expected: Identity, pin, name: str, exclusive: bool = False
+    ) -> None:
         kernel32 = _file_kernel32()
-        source = _open_for_delete(kernel32, src_path)
         try:
-            if _handle_identity(kernel32, source) != expected:
+            source = _open_for_delete(kernel32, src_path)
+        except FileNotFoundError:
+            raise
+        except PermissionError as error:
+            raise _MoveRefused(RENAME_DENIED, f"CreateFileW:{error.strerror}") from error
+        try:
+            try:
+                found = _handle_identity(kernel32, source)
+            except PermissionError as error:
+                detail = f"GetFileInformationByHandle:{error.strerror}"
+                raise _MoveRefused(RENAME_DENIED, detail) from error
+            if found != expected:
                 raise _Changed()
-            _rename_by_handle(kernel32, source, pin, name)
+            _rename_by_handle(_ntdll(), source, pin, name)
         finally:
             kernel32.CloseHandle(source)
 
-    def _pin_path(pin) -> str | None:
+    def _pin_path(pin) -> str:
         kernel32 = _file_kernel32()
         final_path = kernel32.GetFinalPathNameByHandleW
         final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
         final_path.restype = wintypes.DWORD
         buffer = ctypes.create_unicode_buffer(32768)
         if not final_path(pin, buffer, len(buffer), 0):
-            return None
+            raise ctypes.WinError(ctypes.get_last_error())
         path = buffer.value
         for prefix, replacement in _PATH_PREFIXES:
             if path.startswith(prefix):
@@ -219,44 +321,46 @@ else:
         try:
             return os.open(path, _DIR_FLAGS)
         except OSError as error:
-            raise _HolderUnverified() from error
+            raise _HolderUnverified(f"open:errno-{error.errno}") from error
 
     def _pin_identity(pin: int) -> Identity:
         info = os.fstat(pin)
         if not _is_dir(info):
-            raise _HolderUnverified()
+            raise _HolderUnverified("not-a-directory")
         return identity_of(info)
 
-    def _rename_into(src_path: str, expected: Identity, pin: int, name: str) -> None:
+    def _rename_into(
+        src_path: str, expected: Identity, pin: int, name: str, exclusive: bool = False
+    ) -> None:
         if os.rename not in os.supports_dir_fd:
-            raise _HolderUnverified()
+            raise _HolderUnverified("rename-dir-fd-unsupported")
         if path_identity(src_path) != expected:
             raise _Changed()
-        try:
-            os.rename(src_path, name, dst_dir_fd=pin)
-        except PermissionError:
-            raise
-        except OSError as error:
-            raise _HolderUnverified() from error
+        if exclusive:
+            _rename_exclusive(None, src_path, pin, name)
+        else:
+            _rename_posix(None, src_path, pin, name)
 
-    def _pin_path(pin: int) -> str | None:
+    def _pin_path(pin: int) -> str:
         return _fd_path(pin)
 
     def _close_pin(pin: int) -> None:
         os.close(pin)
 
 
-def _fd_path(fd: int) -> str | None:
-    try:
-        if sys.platform.startswith("linux"):
-            return os.readlink(f"/proc/self/fd/{fd}")
-        import fcntl
+def _fd_path(fd: int) -> str:
+    if sys.platform.startswith("linux"):
+        return os.readlink(f"/proc/self/fd/{fd}")
+    import fcntl
 
-        if hasattr(fcntl, "F_GETPATH"):
-            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
-    except OSError:
-        return None
-    return None
+    if hasattr(fcntl, "F_GETPATH"):
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+    raise OSError(errno.ENOTSUP, "no-fd-path")
+
+
+def _location_detail(error: OSError) -> str:
+    winerror = getattr(error, "winerror", None)
+    return f"winerror-{winerror}" if winerror else f"errno-{error.errno}"
 
 
 def _dir_fd_supported() -> bool:
@@ -342,15 +446,20 @@ class _FdTree:
 
     def pin(self, ref: int, expected: Identity) -> int:
         if self.ref_identity(ref) != expected:
-            raise _HolderUnverified()
+            raise _HolderUnverified("identity-mismatch")
         return ref
 
-    def move_into(self, src: int, src_name: str, expected: Identity, pin: int, name: str) -> None:
+    def move_into(
+        self, src: int, src_name: str, expected: Identity, pin: int, name: str, exclusive=False
+    ) -> None:
         if self.identity(src, src_name) != expected:
             raise _Changed()
-        os.rename(src_name, name, src_dir_fd=src, dst_dir_fd=pin)
+        if exclusive:
+            _rename_exclusive(src, src_name, pin, name)
+        else:
+            _rename_posix(src, src_name, pin, name)
 
-    def pin_path(self, pin: int) -> str | None:
+    def pin_path(self, pin: int) -> str:
         return _fd_path(pin)
 
     def unpin(self, pin: int) -> None:
@@ -421,16 +530,18 @@ class _PathTree:
         pin = _open_pin(ref)
         try:
             if _pin_identity(pin) != expected:
-                raise _HolderUnverified()
+                raise _HolderUnverified("identity-mismatch")
         except BaseException:
             _close_pin(pin)
             raise
         return pin
 
-    def move_into(self, src: str, src_name: str, expected: Identity, pin, name: str) -> None:
-        _rename_into(os.path.join(src, src_name), expected, pin, name)
+    def move_into(
+        self, src: str, src_name: str, expected: Identity, pin, name: str, exclusive=False
+    ) -> None:
+        _rename_into(os.path.join(src, src_name), expected, pin, name, exclusive=exclusive)
 
-    def pin_path(self, pin) -> str | None:
+    def pin_path(self, pin) -> str:
         return _pin_path(pin)
 
     def unpin(self, pin) -> None:
@@ -548,8 +659,9 @@ def _open_quarantine(tree, real_root: str, device: int):
     return ref
 
 
-def _kept(target: str, stage: str, reason: str) -> Outcome:
-    return Outcome(target, refused(stage, reason), "kept")
+def _kept(target: str, stage: str, reason: str, detail: str = "", moved_to=None) -> Outcome:
+    proof = replace(refused(stage, reason), detail=detail)
+    return Outcome(target, proof, "kept", moved_to=moved_to)
 
 
 def reclaim(
@@ -584,14 +696,17 @@ def reclaim(
             intact, location = _move_to_holder(
                 tree, parent, name, candidate.identity, holder, held, qname
             )
-        except PermissionError:
+        except _MoveRefused as refusal:
             _drop_holder(tree, quarantine, hname, held)
-            return _kept(target, "quarantine", "rename-denied")
-        except _HolderUnverified:
+            return _kept(target, "quarantine", refusal.reason, refusal.detail)
+        except PermissionError as error:
             _drop_holder(tree, quarantine, hname, held)
-            return _kept(target, "quarantine", HOLDER_UNVERIFIED)
+            return _kept(target, "quarantine", RENAME_DENIED, _location_detail(error))
+        except (_Changed, FileNotFoundError):
+            _drop_holder(tree, quarantine, hname, held)
+            raise
         if not intact:
-            return Outcome(target, refused("identity", CHANGED), "kept", moved_to=location)
+            return _kept(target, "identity", CHANGED, moved_to=location)
         moved = Path(real_root) / QUARANTINE_DIR / hname / qname
         if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
@@ -599,12 +714,10 @@ def reclaim(
         if not proof.proved:
             try:
                 _restore(tree, holder, qname, parent, candidate, name)
-            except _HolderUnverified:
-                kept = refused("quarantine", HOLDER_UNVERIFIED)
-                return Outcome(target, kept, "kept", moved_to=str(moved))
+            except _MoveRefused as refusal:
+                return _kept(target, "quarantine", refusal.reason, refusal.detail, str(moved))
             except _Changed as change:
-                kept = refused("identity", change.reason)
-                return Outcome(target, kept, "kept", moved_to=str(moved))
+                return _kept(target, "identity", change.reason, moved_to=str(moved))
             _drop_holder(tree, quarantine, hname, held)
             return Outcome(target, proof, "kept")
         if tree.identity(holder, qname) != candidate.identity:
@@ -637,6 +750,13 @@ def _holder_intact(tree, holder, held: Identity) -> bool:
         return False
 
 
+def _pinned_location(tree, pin, qname: str) -> str:
+    try:
+        return os.path.join(tree.pin_path(pin), qname)
+    except OSError as error:
+        return f"unresolved:{_location_detail(error)}"
+
+
 def _move_to_holder(
     tree, parent, name: str, identity: Identity, holder, held: Identity, qname: str
 ) -> tuple[bool, str | None]:
@@ -645,8 +765,7 @@ def _move_to_holder(
         tree.move_into(parent, name, identity, pin, qname)
         if _holder_intact(tree, holder, held):
             return True, None
-        location = tree.pin_path(pin)
-        return False, None if location is None else os.path.join(location, qname)
+        return False, _pinned_location(tree, pin, qname)
     finally:
         tree.unpin(pin)
 
@@ -664,7 +783,9 @@ def _restore(tree, holder, qname: str, parent, candidate: Candidate, name: str) 
     except FileNotFoundError:
         pin = tree.pin(parent, candidate.parent_identity)
         try:
-            tree.move_into(holder, qname, candidate.identity, pin, name)
+            tree.move_into(holder, qname, candidate.identity, pin, name, exclusive=True)
+        except FileExistsError:
+            raise _Changed("restore-target-exists") from None
         finally:
             tree.unpin(pin)
         return
