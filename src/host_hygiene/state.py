@@ -40,6 +40,10 @@ def read_json(path: Path, *, expect: type = dict) -> StateRead:
     return StateRead(Path(path), value)
 
 
+def replace_file(source: Path, target: Path) -> None:
+    os.replace(source, target)
+
+
 def write_json(path: Path, value: Any) -> bool:
     path = Path(path)
     current = read_json(path, expect=object)
@@ -51,7 +55,7 @@ def write_json(path: Path, value: Any) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         staging.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
-        os.replace(staging, path)
+        replace_file(staging, path)
     except OSError:
         return False
     return True

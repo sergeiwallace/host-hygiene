@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from host_hygiene.state import replace_file
+
 SCHEMA = 1
 ROTATE_BYTES = 1024 * 1024
 KEEP_GENERATIONS = 2
@@ -53,8 +55,8 @@ def _rotate(path: Path) -> None:
     for generation in range(KEEP_GENERATIONS, 1, -1):
         older = path.with_name(f"{path.name}.{generation - 1}")
         if older.exists():
-            os.replace(older, path.with_name(f"{path.name}.{generation}"))
-    os.replace(path, path.with_name(f"{path.name}.1"))
+            replace_file(older, path.with_name(f"{path.name}.{generation}"))
+    replace_file(path, path.with_name(f"{path.name}.1"))
 
 
 def record_run(mechanism: str, run: Mapping[str, object], *, root: Path) -> OSError | None:

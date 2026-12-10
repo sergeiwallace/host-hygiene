@@ -15,6 +15,8 @@ from typing import Literal
 
 import psutil
 
+from host_hygiene import state
+
 SCHEMA = 2
 OWNER_FILE = ".host-hygiene-owner.json"
 ROOT_PREFIX = "hh-"
@@ -135,7 +137,7 @@ def _write_atomic(path: Path, value: dict[str, object]) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    os.replace(staging, path)
+    state.replace_file(staging, path)
 
 
 def _record_for(pid: int, label: str, producer: str, broker_ref: dict | None = None) -> OwnerRecord:

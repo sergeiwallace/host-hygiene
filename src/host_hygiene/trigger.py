@@ -89,7 +89,7 @@ def _write_atomic(staging: Path, target: Path, value: dict) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    os.replace(staging, target)
+    state.replace_file(staging, target)
     _fsync_dir(target.parent)
 
 
@@ -147,17 +147,23 @@ def _claim(root: Path, dirs: dict[str, Path]) -> list[dict]:
             return claimed
         for item in sorted(dirs["pending"].iterdir()):
             if item.suffix == ".json":
-                target = dirs["claimed"] / item.name
-                os.replace(item, target)
-    for path in sorted(dirs["claimed"].iterdir()):
-        value = _read_item(path)
-        kind = value.get("kind") if value else None
-        if not isinstance(kind, str) or KIND.fullmatch(kind) is None:
-            kind = "malformed"
-        os.replace(path, dirs["done"] / f"{kind}.json")
-        if value is not None:
-            claimed.append(value)
+                _move(item, dirs["claimed"] / item.name)
+        for path in sorted(dirs["claimed"].iterdir()):
+            value = _read_item(path)
+            kind = value.get("kind") if value else None
+            if not isinstance(kind, str) or KIND.fullmatch(kind) is None:
+                kind = "malformed"
+            if _move(path, dirs["done"] / f"{kind}.json") and value is not None:
+                claimed.append(value)
     return claimed
+
+
+def _move(source: Path, target: Path) -> bool:
+    try:
+        state.replace_file(source, target)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _due(config: Config, kinds: set[str], ran: set[str], now: float) -> list[tuple[str, str]]:
