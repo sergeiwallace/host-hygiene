@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import sys
@@ -9,7 +10,7 @@ import sys
 import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, run_cli
 
-from host_hygiene.schedule import api, cron
+from host_hygiene.schedule import api, cron, native
 from host_hygiene.schedule.native import CommandResult, current_platform
 
 PROBES = {
@@ -202,3 +203,166 @@ def test_given_installed_unit_when_kicked_then_the_native_start_runs(
     assert code == 0
     assert json.loads(out)["state"] == "started"
     assert len(runner.calls) == 1
+
+
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="cron is not used on Windows")
+BUS_DOWN = CommandResult(1, "", "no user scheduler on this host")
+
+
+def _files(home) -> list:
+    return sorted(path for path in home.rglob("*") if path.is_file())
+
+
+@POSIX_ONLY
+def test_given_crontab_write_fails_when_falling_back_then_hook_takes_over_and_it_is_reported(
+    setup, capsys, home, native_unreachable, fake_crontab, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL", "crontab: write refused")
+
+    code, out, err = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+
+    assert code == 0
+    assert out.startswith("state=fallback-hook")
+    assert "fallback cron failed" in err and "write refused" in err
+    assert _record(setup)["backend"] == "hook"
+    assert fake_crontab.content() == b""
+
+
+@POSIX_ONLY
+def test_given_crontab_write_fails_and_no_hook_fallback_then_install_exits_3_unrecorded(
+    setup, capsys, home, native_unreachable, fake_crontab, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL", "crontab: write refused")
+
+    code, out, err = _schedule(setup, capsys, "install", "--fallback", "cron")
+
+    assert code == 3
+    assert out.startswith("unavailable(")
+    assert "write refused" in err
+    assert not (setup.state / "scheduler.json").exists()
+
+
+@POSIX_ONLY
+def test_given_native_units_and_bus_down_when_falling_back_then_cron_refuses_to_take_over(
+    setup, capsys, home, runner, fake_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    units = _files(home)
+    runner.respond(_probe(), BUS_DOWN)
+
+    code, out, err = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+
+    assert units
+    assert code == 0
+    assert out.startswith("state=fallback-hook")
+    assert "still on disk" in err and "no user scheduler on this host" in err
+    assert _files(home) == units
+    assert fake_crontab.content() == b""
+    assert "-" not in fake_crontab.calls()
+
+
+@POSIX_ONLY
+def test_given_old_cron_lines_when_native_install_cannot_retire_them_then_it_exits_1(
+    setup, capsys, home, runner, fake_crontab, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    runner.respond(_probe(), BUS_DOWN)
+    _schedule(setup, capsys, "install", "--fallback", "cron")
+    runner.responses.clear()
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL", "crontab: write refused")
+
+    code, out, _ = _schedule(setup, capsys, "install")
+
+    value = json.loads(out)
+    assert code == 1
+    assert value["retired"]["state"] == "failed"
+    assert "old crontab lines remain" in value["reason"]
+    assert [
+        cron.own_name(line, "host-hygiene") for line in fake_crontab.content().splitlines()
+    ] == ["fast"]
+
+
+def test_given_installed_units_and_bus_down_when_status_then_every_pass_unknown_and_exit_1(
+    setup, capsys, home, runner, isolated_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    runner.respond(_probe(), BUS_DOWN)
+
+    code, value = cli_json(capsys, "schedule", "status", "--config", str(setup.file))
+
+    assert code == 1
+    assert value["state"] == "unknown"
+    assert [(row["name"], row["state"]) for row in value["passes"]] == [("fast", "unknown")]
+    assert "no user scheduler on this host" in value["passes"][0]["detail"]
+
+
+@POSIX_ONLY
+def test_given_cron_backend_and_crontab_refused_when_status_then_every_pass_unknown(
+    setup, capsys, home, native_unreachable, fake_crontab, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install", "--fallback", "cron")
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB_FAIL", "crontab: not allowed")
+
+    code, value = cli_json(capsys, "schedule", "status", "--config", str(setup.file))
+
+    assert code == 1
+    assert value["backend"] == "cron"
+    assert [(row["name"], row["state"]) for row in value["passes"]] == [("fast", "unknown")]
+    assert "not allowed" in value["reason"]
+
+
+LINUX_PROFILE = """
+[profile.example-host]
+platform = "linux"
+"""
+
+
+@pytest.mark.parametrize(("linger", "warned"), [("no", True), ("yes", False)])
+def test_given_linux_linger_state_when_status_then_logout_warning_only_without_linger(
+    setup, capsys, home, runner, monkeypatch, tmp_path, linger, warned
+):
+    setup.write(OWNER_ROOT_PASS + LINUX_PROFILE)
+    monkeypatch.setattr(native, "LINGER_DIR", tmp_path / "no-linger-dir")
+    runner.respond(
+        ("loginctl", "show-user", getpass.getuser(), "--property=Linger"),
+        CommandResult(0, f"Linger={linger}\n"),
+    )
+
+    _, value = cli_json(
+        capsys,
+        "schedule",
+        "status",
+        "--profile",
+        "example-host",
+        "--config",
+        str(setup.file),
+    )
+
+    assert value["platform"] == "linux"
+    assert any("timers stop at logout" in item for item in value["warnings"]) is warned
+
+
+def test_given_loginctl_unavailable_when_status_then_the_linger_directory_decides(
+    setup, capsys, home, runner, monkeypatch, tmp_path
+):
+    setup.write(OWNER_ROOT_PASS + LINUX_PROFILE)
+    linger_dir = tmp_path / "linger"
+    linger_dir.mkdir()
+    monkeypatch.setattr(native, "LINGER_DIR", linger_dir)
+    runner.respond(
+        ("loginctl", "show-user", getpass.getuser(), "--property=Linger"),
+        CommandResult(127, "", "loginctl: command not found"),
+    )
+    argv = ("schedule", "status", "--profile", "example-host", "--config", str(setup.file))
+
+    _, without = cli_json(capsys, *argv)
+    (linger_dir / getpass.getuser()).write_text("", encoding="utf-8")
+    _, with_linger = cli_json(capsys, *argv)
+
+    assert any("timers stop at logout" in item for item in without["warnings"])
+    assert with_linger["warnings"] == []

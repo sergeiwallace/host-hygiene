@@ -79,6 +79,11 @@ if [ -n "$HOST_HYGIENE_TEST_CRONTAB_FAIL" ]; then
   echo "$HOST_HYGIENE_TEST_CRONTAB_FAIL" >&2
   exit 1
 fi
+if [ "$1" = "-" ] && [ -n "$HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL" ]; then
+  cat > /dev/null
+  echo "$HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL" >&2
+  exit 1
+fi
 case "$1" in
   -l)
     if [ -f "$store" ]; then cat "$store"; exit 0; fi
@@ -117,6 +122,7 @@ def fake_crontab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeCrontab
     monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]))
     monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB", str(store))
     monkeypatch.delenv("HOST_HYGIENE_TEST_CRONTAB_FAIL", raising=False)
+    monkeypatch.delenv("HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL", raising=False)
     return FakeCrontab(store, bin_dir)
 
 

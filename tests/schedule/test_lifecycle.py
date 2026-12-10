@@ -40,6 +40,12 @@ SYSTEMCTL_PROBE = ("systemctl", "--user", "show", "--property=Version")
 SCHTASKS_PROBE = ("schtasks", "/Query", "/FO", "CSV", "/NH")
 
 
+def _probe_for(platform: str) -> tuple[str, ...]:
+    if platform == "macos":
+        return ("launchctl", "print", f"gui/{_uid()}")
+    return SYSTEMCTL_PROBE if platform == "linux" else SCHTASKS_PROBE
+
+
 def test_given_linux_when_installed_then_units_written_reloaded_and_timers_enabled(
     home, runner, pass_table
 ):
@@ -157,7 +163,22 @@ def test_given_installed_table_when_installed_again_then_unchanged_and_nothing_w
 
     assert result.state == "unchanged"
     assert result.written == () and result.removed == ()
-    assert runner.calls == []
+    assert runner.calls == [_probe_for(platform)]
+    assert {path: path.stat().st_mtime_ns for path in home.rglob("*") if path.is_file()} == snapshot
+
+
+@pytest.mark.parametrize("platform", ["linux", "macos", "windows"])
+def test_given_installed_table_and_scheduler_down_when_installed_again_then_unavailable(
+    platform, home, runner, pass_table
+):
+    install(pass_table, platform)
+    snapshot = {path: path.stat().st_mtime_ns for path in home.rglob("*") if path.is_file()}
+    runner.respond(_probe_for(platform), CommandResult(1, "", "no user scheduler"))
+
+    result = install(pass_table, platform)
+
+    assert result.state == "unavailable"
+    assert "no user scheduler" in result.reason
     assert {path: path.stat().st_mtime_ns for path in home.rglob("*") if path.is_file()} == snapshot
 
 

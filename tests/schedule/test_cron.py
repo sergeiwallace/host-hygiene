@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import pytest
 
@@ -11,6 +12,7 @@ from host_hygiene.schedule import cron
 from host_hygiene.schedule.native import PassSpec
 
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="cron is not used on Windows")
+KICK_WAIT_SECONDS = 20
 
 FOREIGN = (
     b"MAILTO=someone@example.com\n"
@@ -217,13 +219,33 @@ def test_given_crontab_absent_when_status_then_reason_and_no_rows(no_crontab):
     assert rows == []
 
 
-def test_given_installed_line_when_kicked_then_the_pass_command_starts(fake_crontab):
-    spec = PassSpec("job", 300, (sys.executable, "-c", "pass"))
+def test_given_installed_line_when_kicked_then_the_pass_command_runs(fake_crontab, tmp_path):
+    marker = tmp_path / "kicked"
+    script = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')"
+    spec = PassSpec("job", 300, (sys.executable, "-c", script))
     cron.install([spec])
 
     result = cron.kick(spec)
 
+    deadline = time.monotonic() + KICK_WAIT_SECONDS
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert result.state == "started"
+    assert marker.read_text() == "ran"
+
+
+def test_given_crontab_write_refused_when_installed_then_failed_and_crontab_unchanged(
+    fake_crontab, pass_table, monkeypatch
+):
+    fake_crontab.store.write_bytes(FOREIGN)
+    monkeypatch.setenv("HOST_HYGIENE_TEST_CRONTAB_WRITE_FAIL", "crontab: write refused")
+
+    result = cron.install(pass_table)
+
+    assert result.state == "failed"
+    assert "write refused" in result.reason
+    assert fake_crontab.content() == FOREIGN
+    assert fake_crontab.calls() == ["-l", "-"]
 
 
 def test_given_no_line_when_kicked_then_not_installed(fake_crontab):
