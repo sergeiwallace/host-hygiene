@@ -1,0 +1,264 @@
+"""The host-hygiene command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from host_hygiene import __version__, delete, health, measure, owner, state, trigger
+from host_hygiene.config import Config, ConfigError, load
+from host_hygiene.run import run_pass
+from host_hygiene.schedule import api as schedule_api
+
+EXIT_USAGE = 2
+EXIT_UNAVAILABLE = 3
+
+
+def _print(value: Any) -> None:
+    print(json.dumps(value, indent=2, sort_keys=True, default=str))
+
+
+def _config(args: argparse.Namespace) -> Config:
+    return load(args.config, profile=args.profile)
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    config = _config(args)
+    if args.pass_name not in config.passes:
+        print(f"host-hygiene: unknown pass {args.pass_name!r}", file=sys.stderr)
+        return EXIT_USAGE
+    result = run_pass(config, args.pass_name, dry_run=args.dry_run, trigger="manual")
+    value = result.as_json()
+    if not args.dry_run:
+        value["deferred_ran"] = trigger.run_deferred(config, skip=args.pass_name)
+    _print(value)
+    return result.exit_code
+
+
+def _cmd_event(args: argparse.Namespace) -> int:
+    if args.pid is not None and args.pid <= 0:
+        print("host-hygiene: --pid must be a positive integer", file=sys.stderr)
+        return EXIT_USAGE
+    if args.path is not None and ("\x00" in args.path or not os.path.isabs(args.path)):
+        print("host-hygiene: --path must be an absolute path", file=sys.stderr)
+        return EXIT_USAGE
+    config = _config(args)
+    result = trigger.on_event(args.kind, config=config, path=args.path, pid=args.pid)
+    _print(result.as_json())
+    return result.exit_code
+
+
+def _scratch_base(config: Config, name: str | None) -> Path | None:
+    if name is not None:
+        item = config.roots.get(name)
+        return None if item is None else item.path
+    for klass in config.classes.values():
+        if klass.kind == "owner-root" and klass.roots:
+            return config.roots[klass.roots[0]].path
+    item = config.roots.get("tmp")
+    return None if item is None else item.path
+
+
+def _cmd_scratch_root(args: argparse.Namespace) -> int:
+    config = _config(args)
+    base = _scratch_base(config, args.root)
+    if base is None:
+        print("host-hygiene: no [[root]] to create the scratch root under", file=sys.stderr)
+        return EXIT_USAGE
+    pid = args.owner_pid if args.owner_pid is not None else os.getppid()
+    try:
+        path = owner.create_root(base, label=args.label, pid=pid, producer="host-hygiene-cli")
+    except owner.OwnerError as error:
+        print(f"host-hygiene: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    print(path)
+    return 0
+
+
+def _write_record(config: Config, backend: str, reason: str) -> dict[str, Any]:
+    value = {
+        "backend": backend,
+        "reason": reason,
+        "profile": config.profile,
+        "installed_at": time.time(),
+        "passes": list(config.passes),
+    }
+    if not state.write_json(config.package.state_dir / state.SCHEDULER_RECORD, value):
+        raise OSError("scheduler record not written")
+    return value
+
+
+def _hook_schedule(config: Config, action: str, pass_name: str | None) -> int:
+    record = config.package.state_dir / state.SCHEDULER_RECORD
+    if action == "render":
+        _print({"backend": "hook", "units": {}})
+        return 0
+    if action == "install":
+        value = _write_record(config, "hook", config.package.scheduler_reason)
+        _print({"installed": True, **value})
+        return 0
+    if action == "remove":
+        if not delete.remove_state_file(record, record.parent):
+            print("host-hygiene: schedule remove failed: not-installed", file=sys.stderr)
+            return 1
+        _print({"backend": "hook", "removed": True})
+        return 0
+    if action == "status":
+        report = health.status(config, time.time())
+        found = state.scheduler_record(config.package.state_dir)
+        _print(
+            {
+                "backend": "hook",
+                "installed": isinstance(found.value, dict),
+                "passes": [p.as_json() for p in report.passes],
+            }
+        )
+        return 0
+    now = time.time()
+    names = (
+        [pass_name]
+        if pass_name
+        else [item.name for item in config.passes.values() if health.overdue(config, item, now)]
+    )
+    results = [run_pass(config, name, trigger="hook-due").as_json() for name in names]
+    _print({"backend": "hook", "ran": results})
+    failed = [r["pass"] for r in results if r["outcome"] == "failing"]
+    if failed:
+        print("host-hygiene: schedule kick failed: " + ", ".join(failed), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _unavailable(result: Any) -> str | None:
+    if isinstance(result, dict):
+        text = str(result.get("state", ""))
+        if result.get("exit_code") == EXIT_UNAVAILABLE or text.startswith("unavailable"):
+            return text or "unavailable"
+    return None
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    config = _config(args)
+    if args.pass_name is not None and args.pass_name not in config.passes:
+        print(f"host-hygiene: unknown pass {args.pass_name!r}", file=sys.stderr)
+        return EXIT_USAGE
+    if state.backend(config) == "hook":
+        return _hook_schedule(config, args.action, args.pass_name)
+    try:
+        if args.action == "render":
+            result: Any = schedule_api.render(config, platform=args.platform)
+        elif args.action == "kick":
+            result = schedule_api.kick(config, args.pass_name)
+        else:
+            result = getattr(schedule_api, args.action)(config)
+    except NotImplementedError:
+        result = {"state": "unavailable(not-implemented)", "exit_code": EXIT_UNAVAILABLE}
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"host-hygiene: schedule {args.action} failed: {error}", file=sys.stderr)
+        return 1
+    reason = _unavailable(result)
+    if reason is not None:
+        if args.action == "install" and args.fallback == "hook":
+            _write_record(config, "hook", f"fallback: {reason}")
+            print(f"state=fallback-hook reason={reason}")
+            return 0
+        print(reason)
+        return EXIT_UNAVAILABLE
+    if args.action == "install":
+        _write_record(config, "native", "")
+    _print(result)
+    if isinstance(result, dict) and isinstance(result.get("exit_code"), int):
+        return result["exit_code"]
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    config = _config(args)
+    report = health.status(config, time.time())
+    if args.json:
+        _print(report.as_json())
+    else:
+        for row in report.passes:
+            print(f"{row.name}\t{row.verdict}\tlast_success={row.last_success}")
+    return report.exit_code
+
+
+def _cmd_measure(args: argparse.Namespace) -> int:
+    reading = measure.read(args.path)
+    if args.json:
+        _print(reading.as_json())
+    else:
+        print(
+            f"{reading.path}\t{reading.status}\tbytes={reading.bytes_pct:.1f}%\t"
+            f"pressure={reading.pressure_pct:.1f}%\t{reading.reason}"
+        )
+    return 0 if reading.status == "ok" else 1
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    config = _config(args)
+    _print({"ok": True, "effective": config.effective_json()})
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, default=None)
+    common.add_argument("--profile", default=None)
+    top = argparse.ArgumentParser(prog="host-hygiene")
+    top.add_argument("--version", action="version", version=f"host-hygiene {__version__}")
+    commands = top.add_subparsers(dest="command", required=True)
+
+    run = commands.add_parser("run", parents=[common])
+    run.add_argument("--pass", dest="pass_name", required=True)
+    run.add_argument("--dry-run", action="store_true")
+    run.set_defaults(handler=_cmd_run)
+
+    event = commands.add_parser("event", parents=[common])
+    event.add_argument("kind")
+    event.add_argument("--path", default=None)
+    event.add_argument("--pid", type=int, default=None)
+    event.set_defaults(handler=_cmd_event)
+
+    scratch = commands.add_parser("scratch-root", parents=[common])
+    scratch.add_argument("--label", required=True)
+    scratch.add_argument("--owner-pid", type=int, default=None)
+    scratch.add_argument("--root", default=None)
+    scratch.set_defaults(handler=_cmd_scratch_root)
+
+    schedule = commands.add_parser("schedule", parents=[common])
+    schedule.add_argument("action", choices=["render", "install", "remove", "status", "kick"])
+    schedule.add_argument("--pass", dest="pass_name", default=None)
+    schedule.add_argument("--platform", choices=["linux", "macos", "windows"], default=None)
+    schedule.add_argument("--fallback", choices=["hook"], default=None)
+    schedule.set_defaults(handler=_cmd_schedule)
+
+    status = commands.add_parser("status", parents=[common])
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(handler=_cmd_status)
+
+    measure_cmd = commands.add_parser("measure", parents=[common])
+    measure_cmd.add_argument("path")
+    measure_cmd.add_argument("--json", action="store_true")
+    measure_cmd.set_defaults(handler=_cmd_measure)
+
+    config_cmd = commands.add_parser("config", parents=[common])
+    config_cmd.add_argument("action", choices=["check"])
+    config_cmd.set_defaults(handler=_cmd_config)
+    return top
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return args.handler(args)
+    except ConfigError as error:
+        print("host-hygiene: config refused:", file=sys.stderr)
+        for problem in error.problems:
+            print(f"  {problem}", file=sys.stderr)
+        return EXIT_USAGE
