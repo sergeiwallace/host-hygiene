@@ -148,7 +148,16 @@ def _reconcile(
     probe = backend.probe()
     reachable = _runner(probe)
     if reachable.returncode != 0:
-        return InstallResult("unavailable", reason=describe_failure(probe, reachable))
+        reason = describe_failure(probe, reachable)
+        if not passes or not existing:
+            return InstallResult("unavailable", reason=reason)
+        if not pending and not stale_paths:
+            return InstallResult("unchanged-unverified", reason=reason)
+        return InstallResult(
+            "failed",
+            reason="this package's units on disk differ from the pass table and the user"
+            f" scheduler did not answer, so nothing was changed: {reason}",
+        )
     if not pending and not stale_paths:
         return InstallResult("unchanged")
 
@@ -196,6 +205,14 @@ def remove(
     return _reconcile(
         backend, (), _prefix(backend, label_prefix), dry_run=dry_run, changed_state="removed"
     )
+
+
+def installed_units(
+    platform: Platform | None = None, *, label_prefix: str = DEFAULT_LABEL_PREFIX
+) -> list[str]:
+    backend = _backend(platform)
+    found = backend.installed(_prefix(backend, label_prefix))
+    return sorted(str(path) for paths in found.values() for path in paths)
 
 
 def status(

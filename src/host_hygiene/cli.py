@@ -104,19 +104,12 @@ def _write_record(config: Config, backend: str, reason: str) -> dict[str, Any]:
 
 
 def _hook_schedule(config: Config, action: str, pass_name: str | None) -> int:
-    record = config.package.state_dir / state.SCHEDULER_RECORD
     if action == "render":
         _print({"backend": "hook", "units": {}})
         return 0
     if action == "install":
         value = _write_record(config, "hook", config.package.scheduler_reason)
         _print({"installed": True, **value})
-        return 0
-    if action == "remove":
-        if not delete.remove_state_file(record, record.parent):
-            print("host-hygiene: schedule remove failed: not-installed", file=sys.stderr)
-            return 1
-        _print({"backend": "hook", "removed": True})
         return 0
     if action == "status":
         report = health.status(config, time.time())
@@ -166,6 +159,14 @@ def _fallback_failure(result: Any) -> str | None:
 
 def _native_fallback(config: Config, kind: str) -> str | None:
     if kind == "hook":
+        units = schedule_api.native_units(config)
+        if units:
+            print(
+                "host-hygiene: fallback hook refused: this package's native units are still"
+                " on disk: " + ", ".join(units),
+                file=sys.stderr,
+            )
+            return None
         _write_record(config, "hook", "fallback")
         return "fallback-hook"
     try:
@@ -181,6 +182,30 @@ def _native_fallback(config: Config, kind: str) -> str | None:
     return "fallback-cron"
 
 
+def _remove_every_mechanism(config: Config) -> int:
+    try:
+        result = schedule_api.remove(config)
+    except (NotImplementedError, OSError, RuntimeError, ValueError) as error:
+        print(f"host-hygiene: schedule remove failed: {error}", file=sys.stderr)
+        return 1
+    record = config.package.state_dir / state.SCHEDULER_RECORD
+    failed = result.get("exit_code", 0) != 0
+    record_removed = False
+    if not failed and os.path.lexists(record):
+        record_removed = delete.remove_state_file(record, record.parent)
+        if not record_removed:
+            failed = True
+            result["reason"] = f"the scheduler record could not be removed: {record}"
+    result["record_removed"] = record_removed
+    if record_removed and result.get("state") == "unchanged":
+        result["state"] = "removed"
+    if failed:
+        result.update(state="failed", exit_code=1)
+        print(f"host-hygiene: schedule remove failed: {result.get('reason')}", file=sys.stderr)
+    _print(result)
+    return 1 if failed else 0
+
+
 def _cmd_schedule(args: argparse.Namespace) -> int:
     config = _config(args)
     if args.pass_name is not None and args.pass_name not in config.passes:
@@ -193,7 +218,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     target = args.platform or config.platform or current_platform()
     if target == "windows":
         fallbacks = [f for f in fallbacks if f != "cron"]
-    if state.backend(config) == "hook":
+    if args.action == "remove":
+        return _remove_every_mechanism(config)
+    fallback_hook = state.backend(config) == "hook" and args.action != "install"
+    if config.package.scheduler == "hook" or fallback_hook:
         return _hook_schedule(config, args.action, args.pass_name)
     try:
         if args.action == "render":
@@ -217,7 +245,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                     return 0
         print(reason)
         return EXIT_UNAVAILABLE
-    if args.action == "install":
+    succeeded = not isinstance(result, dict) or result.get("exit_code", 0) == 0
+    if args.action == "install" and succeeded:
         _write_record(config, "native", "")
     _print(result)
     if isinstance(result, dict) and isinstance(result.get("exit_code"), int):

@@ -16,7 +16,8 @@ from host_hygiene.schedule.model import InstallResult, PassSpec, PassStatus
 CRON = "cron"
 EXIT_FAILED = 1
 EXIT_UNAVAILABLE = 3
-RUNNING = ("installed", "unchanged")
+RUNNING = ("installed", "unchanged", "unchanged-unverified")
+GONE = ("removed", "unchanged")
 LINGER_WARNING = (
     "linger is off for this user: systemd user timers stop at logout;"
     " run `loginctl enable-linger` to keep them running"
@@ -113,11 +114,34 @@ def install(config: Config, *, platform: str | None = None) -> dict[str, Any]:
     return value
 
 
+def native_units(config: Config) -> list[str]:
+    return native.installed_units(_target(config, None))
+
+
 def remove(config: Config) -> dict[str, Any]:
-    if _uses_cron(config):
-        return _result(CRON, CRON, cron.remove())
     target = _target(config, None)
-    return _result("native", target, native.remove(target))
+    native_result = native.remove(target)
+    cron_result = cron.remove()
+    problems = []
+    if native_result.state not in GONE:
+        problems.append(f"native units remain: {native_result.reason}")
+    cron_owed = _uses_cron(config) or cron_result.state == "failed"
+    if cron_result.state not in GONE and cron_owed:
+        problems.append(f"crontab lines remain: {cron_result.reason}")
+    removed = [*native_result.removed, *cron_result.removed]
+    if problems:
+        state_name, exit_code = "failed", EXIT_FAILED
+    else:
+        state_name, exit_code = ("removed" if removed else "unchanged"), 0
+    return {
+        "backend": state.backend(config),
+        "platform": target,
+        "state": state_name,
+        "removed": removed,
+        "reason": "; ".join(problems),
+        "mechanisms": {"native": _retired(native_result), "cron": _retired(cron_result)},
+        "exit_code": exit_code,
+    }
 
 
 def _status_value(
