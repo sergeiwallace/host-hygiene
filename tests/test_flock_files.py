@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from host_hygiene import proof
 from host_hygiene.run import run_pass
 
 POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file types and flock only")
@@ -134,3 +135,29 @@ def test_given_old_symlink_candidates_when_a_pass_runs_then_they_are_kept(setup)
     assert os.path.islink(to_dir) and os.path.islink(dangling)
     assert (target / "keep.txt").read_text() == "keep"
     assert _residue(result)["refused"] == {"flock/unknown": 2}
+
+
+@POSIX
+def test_given_a_file_candidate_swapped_for_a_directory_before_the_open_then_it_is_kept(
+    setup, monkeypatch
+):
+    setup.write(FLOCK_ONLY)
+    old = setup.root / "tmpswapped"
+    old.write_text("old")
+    _age(old)
+    real_candidate_files = proof._candidate_files
+
+    def swap_after_the_type_check(path, limit):
+        found = real_candidate_files(path, limit)
+        if os.fspath(path) == os.fspath(old) and old.is_file():
+            old.unlink()
+            old.mkdir()
+            (old / "keep.txt").write_text("keep")
+        return found
+
+    monkeypatch.setattr(proof, "_candidate_files", swap_after_the_type_check)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert (old / "keep.txt").read_text() == "keep"
+    assert _residue(result)["refused"] == {"flock/unknown": 1}

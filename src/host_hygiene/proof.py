@@ -682,6 +682,8 @@ def flock_state(path: Path) -> FlockState:
             return "unknown"
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                if os.fspath(file) == os.fspath(path):
+                    return "unknown"
                 continue
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
