@@ -373,3 +373,23 @@ def test_given_a_quarantine_dir_owned_by_another_user_when_reclaimed_then_it_is_
     assert outcome.action == "kept"
     assert outcome.proof.reason == "quarantine-unusable"
     assert (victim / "a.txt").exists()
+
+
+def test_given_a_read_only_entry_whose_delete_fails_then_its_read_only_bit_is_restored(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows only: the read-only attribute is cleared through the handle")
+    directory = tmp_path / "full"
+    directory.mkdir()
+    (directory / "inside.txt").write_text("keep")
+    os.chmod(directory, stat.S_IREAD)
+    readonly = stat.FILE_ATTRIBUTE_READONLY
+
+    try:
+        with pytest.raises(OSError):
+            delete._delete_by_handle(str(directory), path_identity(directory))
+        attributes = os.stat(directory).st_file_attributes
+    finally:
+        os.chmod(directory, stat.S_IWRITE | stat.S_IREAD)
+
+    assert attributes & readonly
+    assert (directory / "inside.txt").read_text() == "keep"
