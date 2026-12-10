@@ -226,7 +226,77 @@ def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_dea
     assert exit_code == 0
     assert ended - started < grace + budget + 0.5 * TIME_SCALE
     assert not first_root.exists()
+    drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
+    ran_again = len(drained[0]["passes"]) == 2
     pending = setup.state / "events" / "pending"
     left_queued = pending.is_dir() and any(pending.iterdir())
     deferred = trigger.read_deferred(setup.load()) == ["fast"]
-    assert not third_root.exists() or left_queued or deferred
+    assert not third_root.exists() or ran_again or left_queued or deferred
+    marks = json.loads((setup.state / "owner-dead-since.json").read_text())
+    assert any(key.startswith(f"{third.pid}:") for key in marks)
+
+
+SLOW_SECONDS = 0.4 * TIME_SCALE
+INSTALL_PASSES = 5
+
+
+def _budget_split_config(setup, *, grace: float, budget: float) -> None:
+    script = setup.script(
+        "slow.py",
+        f"""
+        import json, time
+        time.sleep({SLOW_SECONDS})
+        print(json.dumps({{"reclaimed": 0, "bytes_freed": 0, "refused": 0, "errors": []}}))
+        """,
+    )
+    exe = sys.executable.replace("\\", "/")
+    body = ROOT_ONLY_PASS.format(grace=grace)
+    for index in range(INSTALL_PASSES):
+        body += f"""
+[[class]]
+name = "slow{index}"
+kind = "command"
+run = ["{exe}", "{script}"]
+
+[[pass]]
+name = "install{index}"
+classes = ["slow{index}"]
+every_seconds = 300
+on = ["install"]
+"""
+    setup.write(body)
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+
+
+def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alone(setup, capsys):
+    budget = 1.0 * TIME_SCALE
+    _budget_split_config(setup, grace=3 * budget, budget=budget)
+
+    started = time.monotonic()
+    code, value = cli_json(capsys, "event", "install", "--config", str(setup.file))
+    elapsed = time.monotonic() - started
+
+    assert code == 0
+    outcomes = [p["outcome"] for p in value["passes"]]
+    assert len(outcomes) == INSTALL_PASSES
+    assert "deferred" in outcomes
+    assert set(outcomes) == {"completed", "deferred"}
+    assert elapsed < budget + SLOW_SECONDS + 0.5 * TIME_SCALE
+
+
+def test_given_a_named_owner_event_then_its_wait_is_added_to_the_budget(setup, children, capsys):
+    budget = 1.0 * TIME_SCALE
+    grace = 3 * budget
+    _budget_split_config(setup, grace=grace, budget=budget)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+
+    code, value, elapsed = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+    assert elapsed >= grace
