@@ -9,6 +9,7 @@ from typing import Any
 
 from host_hygiene import history, owner, state
 from host_hygiene.config import Config, PassConfig
+from host_hygiene.delete import QUARANTINE_DIR
 
 SUCCESS = frozenset({"completed", "partial-deferred"})
 FAILING_RUNS = 3
@@ -64,6 +65,7 @@ class StatusReport:
     installed_at: float | None = None
     passes: list[PassStatus] = field(default_factory=list)
     owner_roots: list[dict[str, Any]] = field(default_factory=list)
+    quarantine: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     state: str = "scheduled"
 
@@ -87,6 +89,7 @@ class StatusReport:
             "installed_at": self.installed_at,
             "passes": [{**p.as_json(), "healthy": not self._unhealthy(p)} for p in self.passes],
             "owner_roots": self.owner_roots,
+            "quarantine": self.quarantine,
             "problems": self.problems,
         }
 
@@ -128,6 +131,26 @@ def _tree_bytes(path: Path) -> int | None:
             except OSError:
                 continue
     return total
+
+
+def _quarantine(config: Config) -> list[dict[str, Any]]:
+    found = []
+    for name, root in sorted(config.roots.items()):
+        directory = Path(root.path) / QUARANTINE_DIR
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        if entries:
+            found.append(
+                {
+                    "root": name,
+                    "path": str(directory),
+                    "entries": len(entries),
+                    "bytes": _tree_bytes(directory),
+                }
+            )
+    return found
 
 
 def _owner_roots(config: Config) -> list[dict[str, Any]]:
@@ -211,4 +234,5 @@ def status(config: Config, now: float) -> StatusReport:
             )
         )
     report.owner_roots = _owner_roots(config)
+    report.quarantine = _quarantine(config)
     return report
