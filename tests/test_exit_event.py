@@ -1,4 +1,4 @@
-"""An exit event records the owner's death and waits out its grace, so the event alone reaps."""
+"""An exit event records the owner's death, waits out its grace and runs its passes in budget."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 import pytest
 from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
 
-from host_hygiene import owner, pytest_plugin
+from host_hygiene import owner, pytest_plugin, trigger
 from host_hygiene.cli import main
 
 GRACE = 1.0 * TIME_SCALE
@@ -50,6 +50,21 @@ def _write(
         "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
     )
     setup.file.write_text(text)
+
+
+ROOT_ONLY_PASS = """
+[[class]]
+name = "scratch"
+kind = "owner-root"
+roots = ["tmp"]
+grace_seconds = {grace}
+
+[[pass]]
+name = "fast"
+classes = ["scratch"]
+every_seconds = 300
+on = ["pytest-end"]
+"""
 
 
 def _pytest_root(setup, children):
@@ -177,3 +192,41 @@ def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(se
     code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
     assert code == 0
+
+
+def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_deadline(
+    setup, children, capsys
+):
+    grace, budget = 2 * GRACE, 0.5 * TIME_SCALE
+    setup.write(ROOT_ONLY_PASS.format(grace=grace))
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
+    )
+    setup.file.write_text(text)
+    first_root, first = _pytest_root(setup, children)
+    third_root, third = _pytest_root(setup, children)
+    children.stop(first)
+    children.stop(third)
+    finished = []
+    argv = ["event", "pytest-end", "--pid", str(first.pid), "--config", str(setup.file)]
+    started = time.monotonic()
+    worker = threading.Thread(target=lambda: finished.append((main(argv), time.monotonic())))
+    worker.start()
+    while not _claimed(setup) and time.monotonic() < started + 5 * TIME_SCALE:
+        time.sleep(0.02)
+    time.sleep(max(0.0, started + 0.9 * grace - time.monotonic()))
+
+    code, value, _ = _event(capsys, setup, third.pid)
+    first_still_draining = worker.is_alive()
+    worker.join()
+
+    assert (code, value["reason"]) == (0, "worker-busy")
+    assert first_still_draining
+    exit_code, ended = finished[0]
+    assert exit_code == 0
+    assert ended - started < grace + budget + 0.5 * TIME_SCALE
+    assert not first_root.exists()
+    pending = setup.state / "events" / "pending"
+    left_queued = pending.is_dir() and any(pending.iterdir())
+    deferred = trigger.read_deferred(setup.load()) == ["fast"]
+    assert not third_root.exists() or left_queued or deferred
