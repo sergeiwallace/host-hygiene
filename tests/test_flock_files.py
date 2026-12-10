@@ -34,6 +34,7 @@ on = ["session-end"]
 
 ALL_PROOFS = _age_pass('["not-resident", "no-flock", "visible"]')
 FLOCK_ONLY = _age_pass('["no-flock", "visible"]')
+RESIDENCY_ONLY = _age_pass('["not-resident", "visible"]')
 
 
 def _age(path, seconds: float = 7200) -> None:
@@ -58,6 +59,21 @@ def test_given_an_old_unlocked_file_candidate_when_a_pass_runs_then_it_is_remove
 
     assert _residue(result)["refused"] == {}
     assert not old.exists(), _residue(result)
+    assert _residue(result)["reclaimed"] == 1
+
+
+def test_given_an_old_file_candidate_under_residency_only_when_a_pass_runs_then_it_is_removed(
+    setup,
+):
+    setup.write(RESIDENCY_ONLY)
+    old = setup.root / "tmpresident.txt"
+    old.write_text("old")
+    _age(old)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert _residue(result)["refused"] == {}
+    assert not old.exists()
     assert _residue(result)["reclaimed"] == 1
 
 
