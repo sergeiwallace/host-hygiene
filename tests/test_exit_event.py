@@ -111,6 +111,22 @@ def test_given_a_pytest_end_event_alone_then_it_waits_out_the_grace_and_reaps_th
     assert elapsed >= GRACE
 
 
+def test_given_a_sleep_that_wakes_before_the_wall_clock_then_the_event_still_reaps(
+    setup, children, capsys, monkeypatch
+):
+    _write(setup)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+    sleep = time.sleep
+    monkeypatch.setattr(trigger.time, "sleep", lambda seconds: sleep(seconds * 0.8))
+
+    code, value, _ = _event(capsys, setup, process.pid)
+
+    assert code == 0
+    assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
+    assert not root.exists()
+
+
 def test_given_an_owner_still_alive_then_the_event_neither_waits_nor_reaps(setup, children, capsys):
     _write(setup)
     root, process = _pytest_root(setup, children)
