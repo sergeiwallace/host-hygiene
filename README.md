@@ -189,6 +189,13 @@ Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-rem
 `install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
 pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
+`host-hygiene event` runs the passes before it returns, so it can block for up to the largest
+`grace_seconds` of the `owner-root` and `owner-process` classes plus `event_budget_seconds`
+(the budget alone when no event it drains names an owner still in its grace). An event that
+finds the drain already running returns at once. A hook that must not hold up its caller runs
+the command in the background, for example `host-hygiene event session-end &` in a POSIX shell
+or through `Start-Process` on Windows.
+
 ## Safety contract
 
 - Only `delete.py` removes files and only `process.py` signals processes; a test parses every
