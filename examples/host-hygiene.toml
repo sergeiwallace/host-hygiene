@@ -5,6 +5,8 @@
 [package]
 apply = false
 state_dir = "auto"
+# Time for an event's passes, started after its grace wait; at least the largest
+# owner-process term_seconds + 30.
 event_budget_seconds = 120
 delete_veto = []
 scheduler = "native"
