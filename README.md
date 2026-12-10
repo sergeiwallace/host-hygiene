@@ -72,6 +72,7 @@ pre_run = []                # argv run before each pass: 0 runs, 75 holds, other
 signal_broker = []          # macOS: argv that receives one signal request as JSON on stdin
 signal_keep_exe = []        # executables that are never signalled
 manifest_limit = 50000      # descendants bound at proof time; over it the proof is unknown
+quarantine_grace_seconds = 86400  # quarantine leftovers older than this are purged
 residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
 
 [[volume]]                  # a filesystem to measure for pressure
@@ -155,7 +156,15 @@ no fallback is tried. `status --json` names the backend in use.
 failures in a row), never run more than twice its interval after install, or unknown. A corrupt
 history or state file reads as unknown, is named in `problems`, and is left in place.
 `status --json` also lists each root's quarantine leftovers (entries and bytes), which a
-refused or interrupted delete leaves behind for you to inspect.
+refused or interrupted delete leaves behind for you to inspect. A later pass purges a leftover
+once nothing in it has changed for `quarantine_grace_seconds` (default one day, at least 600):
+each pass that runs an `owner-root` or `age-residue` class checks the quarantine dirs of that
+class's roots, and each leftover goes through the same bound delete, with the residency and
+flock proofs run again. The purge is reported as the `quarantine-purge` class and follows the
+`apply` setting of the classes that cover the root.
+
+`bytes_freed` counts allocated blocks (`st_blocks * 512`) on POSIX, so a sparse file counts
+what it held on disk, not its apparent size. Windows counts the file size.
 
 Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-removed`,
 `install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a

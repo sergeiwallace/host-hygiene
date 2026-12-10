@@ -22,6 +22,14 @@ and the advisory credits the reporter unless they ask otherwise.
   without the ownership marker, or a group signal.
 - A config, event or state file that makes the package act instead of refusing.
 
+## Known limits
+
+- On macOS, psutil cannot read a process's memory maps, so residency sees open files and
+  working directories but not a process that mapped a file and then closed its descriptor.
+  Such a file can be removed while it is still mapped. Unlinking is safe for the process
+  holding the mapping: the data stays readable through the mapping until it is unmapped, and
+  only the directory entry goes away.
+
 ## Out of scope
 
 - Effects of a `command` or `tool-command` class you configured; those tools run with your
