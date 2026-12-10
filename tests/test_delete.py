@@ -299,6 +299,48 @@ def test_given_a_veto_that_exits_1_when_a_pass_runs_then_the_whole_batch_is_kept
     assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
 
 
+def test_given_a_veto_that_times_out_when_a_pass_runs_then_the_whole_batch_is_kept(
+    setup, children, monkeypatch
+):
+    first, first_owner = dead_owner_root(setup, children, "first")
+    second, second_owner = dead_owner_root(setup, children, "second")
+    script = setup.script("veto.py", "import sys, time\nsys.stdin.read()\ntime.sleep(60)\n")
+    _veto_config(setup, script)
+    children.stop(first_owner)
+    children.stop(second_owner)
+    run_command = delete.process.run_command
+    results = []
+
+    def short_timeout(argv, *, timeout, stdin_text=None):
+        result = run_command(argv, timeout=0.5, stdin_text=stdin_text)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(delete.process, "run_command", short_timeout)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert [(r.returncode, r.reason) for r in results] == [(None, "timeout")]
+    assert first.exists() and second.exists()
+    assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+
+
+def test_given_a_veto_that_cannot_be_spawned_when_a_pass_runs_then_the_whole_batch_is_kept(
+    setup, children
+):
+    first, first_owner = dead_owner_root(setup, children, "first")
+    second, second_owner = dead_owner_root(setup, children, "second")
+    missing = (setup.tmp_path / "no-such-veto").as_posix()
+    setup.write(OWNER_ROOT_PASS, package=f'delete_veto = ["{missing}"]')
+    children.stop(first_owner)
+    children.stop(second_owner)
+
+    result = run_pass(setup.load(), "fast")
+
+    assert first.exists() and second.exists()
+    assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+
+
 def test_given_a_windows_entry_replaced_before_its_handle_delete_then_the_replacement_survives(
     tmp_path, monkeypatch
 ):
