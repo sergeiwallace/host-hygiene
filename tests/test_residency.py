@@ -247,91 +247,28 @@ def test_given_a_malformed_allow_entry_when_checked_then_config_check_refuses_it
     assert "residency_unreadable_allow[0]" in err
 
 
-def test_given_a_windows_profile_with_a_prefix_entry_when_checked_then_it_is_refused(setup, capsys):
-    setup.write(
-        OWNER_ROOT_PASS + '\n[profile.example-host]\nplatform = "windows"\n',
-        package='residency_unreadable_allow = [{ exe_prefix = "C:/Windows/" }]',
-    )
-
-    code, _, err = run_cli(
-        capsys, "config", "check", "--config", str(setup.file), "--profile", "example-host"
-    )
-
-    assert code == 2
-    assert "not supported on Windows" in err
-
-
-def _entry_raw(prefix: str) -> str:
-    return f'[{{ exe_prefix = "{prefix}" }}]'
-
-
-@pytest.mark.parametrize("prefix", ["usr/bin/", "/", "/usr/bin"])
-def test_given_a_bad_exe_prefix_when_checked_then_config_check_refuses_it(setup, capsys, prefix):
-    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {_entry_raw(prefix)}")
+def test_given_an_exe_prefix_entry_when_checked_then_it_is_refused_as_an_unknown_form(
+    setup, capsys
+):
+    setup.write(OWNER_ROOT_PASS, package='residency_unreadable_allow = [{ exe_prefix = "/usr/" }]')
 
     code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
     assert code == 2
-    assert "residency_unreadable_allow[0]" in err
-
-
-def _usr_bin_binary() -> str:
-    for name in ("true", "ls", "env"):
-        found = shutil.which(name)
-        if found and os.path.realpath(found).startswith("/usr/bin/"):
-            return os.path.realpath(found)
-    pytest.skip("no binary resolves under /usr/bin here")
-
-
-@POSIX_ONLY
-def test_given_a_real_binary_under_usr_bin_then_the_prefix_entry_matches(setup, children, source):
-    exe = _usr_bin_binary()
-    source(_child(exe=exe), _parent())
-
-    root, report = _run(setup, children, _entry_raw("/usr/bin/"))
-
-    assert not root.exists()
-    assert report["reclaimed"] == 1
+    assert "residency_unreadable_allow[0] has keys ['exe_prefix']" in err
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only: the SIP restricted flag")
-def test_given_a_root_owned_binary_without_the_sip_flag_then_the_prefix_entry_does_not_match(
+def test_given_a_root_owned_exe_without_the_sip_flag_then_the_exe_entry_does_not_match(
     setup, children, source, monkeypatch
 ):
-    exe = _usr_bin_binary()
+    exe = _trusted_exe()
     monkeypatch.setattr(proof, "_file_flags", lambda path: 0)
     source(_child(exe=exe), _parent())
 
-    root, report = _run(setup, children, _entry_raw("/usr/bin/"))
+    root, report = _run(setup, children, _entry("exe", exe))
 
     _kept(root, report)
-
-
-def _chain(setup, monkeypatch, *, trust_dirs: bool) -> str:
-    tool = setup.tmp_path / "chain" / "bin" / "tool"
-    tool.parent.mkdir(parents=True)
-    tool.write_text("#!/bin/sh\n")
-    exe = os.path.realpath(tool)
-    real = proof._root_owned_unwritable
-    monkeypatch.setattr(
-        proof, "_root_owned_unwritable", lambda path: path == exe or trust_dirs or real(path)
-    )
-    monkeypatch.setattr(proof, "_file_flags", lambda path: proof.SF_RESTRICTED)
-    return exe
-
-
-@POSIX_ONLY
-@pytest.mark.parametrize(("trust_dirs", "reaped"), [(False, False), (True, True)])
-def test_given_a_user_writable_directory_in_the_prefix_chain_then_the_entry_does_not_match(
-    setup, children, source, monkeypatch, trust_dirs, reaped
-):
-    exe = _chain(setup, monkeypatch, trust_dirs=trust_dirs)
-    source(_child(exe=exe), _parent())
-    prefix = os.path.realpath(setup.tmp_path / "chain") + os.sep
-
-    root, _ = _run(setup, children, _entry_raw(prefix))
-
-    assert root.exists() is not reaped
 
 
 def test_given_a_process_whose_owner_cannot_be_read_and_no_entry_then_the_root_is_kept(
