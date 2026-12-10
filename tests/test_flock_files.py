@@ -56,6 +56,7 @@ def test_given_an_old_unlocked_file_candidate_when_a_pass_runs_then_it_is_remove
 
     result = run_pass(setup.load(), "fast")
 
+    assert _residue(result)["refused"] == {}
     assert not old.exists(), _residue(result)
     assert _residue(result)["reclaimed"] == 1
 
