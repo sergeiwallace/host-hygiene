@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from host_hygiene import __version__, delete, health, measure, owner, state, trigger
-from host_hygiene.config import Config, ConfigError, load
+from host_hygiene.config import Config, ConfigError, current_platform, load
 from host_hygiene.run import run_pass
 from host_hygiene.schedule import api as schedule_api
 
 EXIT_USAGE = 2
 EXIT_UNAVAILABLE = 3
+FALLBACKS = ("cron", "hook")
 
 
 def _print(value: Any) -> None:
@@ -71,8 +72,17 @@ def _cmd_scratch_root(args: argparse.Namespace) -> int:
         print("host-hygiene: no [[root]] to create the scratch root under", file=sys.stderr)
         return EXIT_USAGE
     pid = args.owner_pid if args.owner_pid is not None else os.getppid()
+    broker_ref = None
+    if args.broker_ref_file is not None:
+        try:
+            broker_ref = json.loads(Path(args.broker_ref_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(f"host-hygiene: --broker-ref-file unreadable: {error}", file=sys.stderr)
+            return EXIT_USAGE
     try:
-        path = owner.create_root(base, label=args.label, pid=pid, producer="host-hygiene-cli")
+        path = owner.create_root(
+            base, label=args.label, pid=pid, producer="host-hygiene-cli", broker_ref=broker_ref
+        )
     except owner.OwnerError as error:
         print(f"host-hygiene: {error}", file=sys.stderr)
         return EXIT_USAGE
@@ -142,11 +152,32 @@ def _unavailable(result: Any) -> str | None:
     return None
 
 
+def _native_fallback(config: Config, kind: str) -> str | None:
+    if kind == "hook":
+        _write_record(config, "hook", "fallback")
+        return "fallback-hook"
+    try:
+        result = schedule_api.install(config, platform="cron")
+    except (NotImplementedError, OSError, RuntimeError, ValueError):
+        return None
+    if _unavailable(result) is not None:
+        return None
+    _write_record(config, "cron", "fallback")
+    return "fallback-cron"
+
+
 def _cmd_schedule(args: argparse.Namespace) -> int:
     config = _config(args)
     if args.pass_name is not None and args.pass_name not in config.passes:
         print(f"host-hygiene: unknown pass {args.pass_name!r}", file=sys.stderr)
         return EXIT_USAGE
+    fallbacks = [f for f in (args.fallback or "").split(",") if f]
+    if any(f not in FALLBACKS for f in fallbacks):
+        print(f"host-hygiene: --fallback takes {','.join(FALLBACKS)}", file=sys.stderr)
+        return EXIT_USAGE
+    target = args.platform or config.platform or current_platform()
+    if target == "windows":
+        fallbacks = [f for f in fallbacks if f != "cron"]
     if state.backend(config) == "hook":
         return _hook_schedule(config, args.action, args.pass_name)
     try:
@@ -163,10 +194,12 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         return 1
     reason = _unavailable(result)
     if reason is not None:
-        if args.action == "install" and args.fallback == "hook":
-            _write_record(config, "hook", f"fallback: {reason}")
-            print(f"state=fallback-hook reason={reason}")
-            return 0
+        if args.action == "install":
+            for kind in fallbacks:
+                outcome = _native_fallback(config, kind)
+                if outcome is not None:
+                    print(f"state={outcome} reason={reason}")
+                    return 0
         print(reason)
         return EXIT_UNAVAILABLE
     if args.action == "install":
@@ -229,13 +262,14 @@ def parser() -> argparse.ArgumentParser:
     scratch.add_argument("--label", required=True)
     scratch.add_argument("--owner-pid", type=int, default=None)
     scratch.add_argument("--root", default=None)
+    scratch.add_argument("--broker-ref-file", type=Path, default=None)
     scratch.set_defaults(handler=_cmd_scratch_root)
 
     schedule = commands.add_parser("schedule", parents=[common])
     schedule.add_argument("action", choices=["render", "install", "remove", "status", "kick"])
     schedule.add_argument("--pass", dest="pass_name", default=None)
     schedule.add_argument("--platform", choices=["linux", "macos", "windows"], default=None)
-    schedule.add_argument("--fallback", choices=["hook"], default=None)
+    schedule.add_argument("--fallback", default=None)
     schedule.set_defaults(handler=_cmd_schedule)
 
     status = commands.add_parser("status", parents=[common])

@@ -365,11 +365,24 @@ class OwnerProcessClass:
         marked = _marked_pids(dead_roots)
         snapshot = ctx.snapshot()
         for path in dead_roots:
+            record = owner.read_record(path)
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            fence = {"root": str(path), "st_dev": info.st_dev, "st_ino": info.st_ino}
             pids = marked[path] | set(snapshot.residents(path).pids)
             for pid in sorted(pids):
                 token = owner.start_token(pid)
                 if token is not None:
-                    yield process.ProcessCandidate(pid, token, path, self.name)
+                    yield process.ProcessCandidate(
+                        pid,
+                        token,
+                        path,
+                        self.name,
+                        None if record is None else record.as_json(),
+                        fence,
+                    )
 
     def prove(self, candidate: process.ProcessCandidate, ctx: RunContext) -> ProofResult:
         if candidate.pid == os.getpid():
@@ -384,8 +397,6 @@ class OwnerProcessClass:
             return refused("process", "unknown")
         if found.start_token != candidate.start_token:
             return refused("process", "token-changed")
-        if record is None or candidate.start_token <= record.start_token:
-            return refused("process", "not-younger-than-owner")
         try:
             proc = psutil.Process(candidate.pid)
         except psutil.Error:
@@ -395,6 +406,8 @@ class OwnerProcessClass:
             return refused("process", "user-unknown")
         if not same:
             return refused("process", "other-user")
+        if record is None or candidate.start_token <= record.start_token:
+            return refused("process", "not-younger-than-owner")
         marker = _marked(proc, candidate.root)
         if marker is None:
             return refused("process", "environ-unknown")

@@ -75,6 +75,12 @@ def identity_of(info: os.stat_result) -> Identity:
     return (info.st_dev, info.st_ino)
 
 
+def path_identity(path: str | os.PathLike[str]) -> Identity:
+    if sys.platform == "win32":
+        return _windows_identity(os.fspath(path))
+    return identity_of(os.lstat(path))
+
+
 @dataclass(frozen=True)
 class Candidate:
     path: Path
@@ -104,11 +110,12 @@ class Candidate:
 def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candidate | None:
     try:
         info = os.lstat(candidate.path)
-        parent = os.lstat(candidate.path.parent)
+        own = path_identity(candidate.path)
+        parent = path_identity(candidate.path.parent)
     except OSError:
         return None
-    manifest = {identity_of(info)}
-    if stat.S_ISDIR(info.st_mode):
+    manifest = {own}
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
         stack = [str(candidate.path)]
         while stack:
             try:
@@ -118,19 +125,19 @@ def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candid
             for entry in entries:
                 try:
                     entry_info = os.lstat(entry.path)
+                    manifest.add(path_identity(entry.path))
                 except OSError:
                     return None
-                manifest.add(identity_of(entry_info))
                 if len(manifest) > limit:
                     return None
-                if stat.S_ISDIR(entry_info.st_mode):
+                if stat.S_ISDIR(entry_info.st_mode) and not stat.S_ISLNK(entry_info.st_mode):
                     stack.append(entry.path)
     return Candidate(
         candidate.path,
         candidate.root,
         candidate.klass,
-        identity_of(info),
-        identity_of(parent),
+        own,
+        parent,
         frozenset(manifest),
     )
 
@@ -544,6 +551,73 @@ if sys.platform == "win32":
         library.RmEndSession.argtypes = [wintypes.DWORD]
         return library
 
+    _DELETE = 0x00010000
+    _FILE_READ_ATTRIBUTES = 0x0080
+    _FILE_WRITE_ATTRIBUTES = 0x0100
+    _SHARE_ALL = 0x1 | 0x2 | 0x4
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    _FILE_DISPOSITION_INFO = 4
+    _FILE_DISPOSITION_INFO_EX = 21
+    _DISPOSITION_FLAGS = 0x1 | 0x2 | 0x10
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _DispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    class _DispositionInfoEx(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD)]
+
+    def _file_kernel32():
+        library = _kernel32()
+        library.GetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ByHandleFileInformation),
+        ]
+        library.SetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        return library
+
+    def _open_entry(kernel32, path: str, access: int):
+        flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
+        handle = kernel32.CreateFileW(path, access, _SHARE_ALL, None, _OPEN_EXISTING, flags, None)
+        if handle in (None, _INVALID_HANDLE):
+            code = ctypes.get_last_error()
+            if code in _ERROR_FILE_NOT_FOUND:
+                raise FileNotFoundError(errno.ENOENT, "not found", path)
+            raise PermissionError(errno.EACCES, f"winerror-{code}", path)
+        return handle
+
+    def _handle_identity(kernel32, handle) -> Identity:
+        info = _ByHandleFileInformation()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise PermissionError(errno.EACCES, f"winerror-{ctypes.get_last_error()}")
+        return (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
+
+    def _windows_identity(path: str) -> Identity:
+        kernel32 = _file_kernel32()
+        handle = _open_entry(kernel32, path, _FILE_READ_ATTRIBUTES)
+        try:
+            return _handle_identity(kernel32, handle)
+        finally:
+            kernel32.CloseHandle(handle)
+
     def _windows_exclusive_open_state(files: list[Path]) -> FlockState:
         kernel32 = _kernel32()
         for file in files:
@@ -609,6 +683,9 @@ if sys.platform == "win32":
             manager.RmEndSession(session)
 
 else:
+
+    def _windows_identity(path: str) -> Identity:
+        raise OSError(errno.ENOSYS, "Windows only")
 
     def _windows_exclusive_open_state(files: list[Path]) -> FlockState:
         raise OSError(errno.ENOSYS, "Windows only")

@@ -18,6 +18,7 @@ from host_hygiene.proof import (
     ProofResult,
     Verdict,
     identity_of,
+    path_identity,
     refused,
 )
 
@@ -26,6 +27,49 @@ VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
 CHANGED = "changed-after-proof"
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+if sys.platform == "win32":
+    import ctypes
+
+    from host_hygiene.proof import _file_kernel32, _handle_identity, _open_entry
+
+    _DELETE = 0x00010000
+    _FILE_READ_ATTRIBUTES = 0x0080
+    _FILE_WRITE_ATTRIBUTES = 0x0100
+    _FILE_DISPOSITION_INFO = 4
+    _FILE_DISPOSITION_INFO_EX = 21
+    _DISPOSITION_FLAGS = 0x1 | 0x2 | 0x10
+
+    class _DispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+    class _DispositionInfoEx(ctypes.Structure):
+        _fields_ = [("Flags", ctypes.c_ulong)]
+
+    def _delete_by_handle(path: str, expected: Identity) -> None:
+        kernel32 = _file_kernel32()
+        access = _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES
+        handle = _open_entry(kernel32, path, access)
+        try:
+            if _handle_identity(kernel32, handle) != expected:
+                raise _Changed()
+            set_info = kernel32.SetFileInformationByHandle
+            extended = _DispositionInfoEx(_DISPOSITION_FLAGS)
+            size = ctypes.sizeof(extended)
+            if set_info(handle, _FILE_DISPOSITION_INFO_EX, ctypes.byref(extended), size):
+                return
+            plain = _DispositionInfo(1)
+            if set_info(handle, _FILE_DISPOSITION_INFO, ctypes.byref(plain), ctypes.sizeof(plain)):
+                return
+            raise PermissionError(f"winerror-{ctypes.get_last_error()}")
+        finally:
+            kernel32.CloseHandle(handle)
+
+else:
+
+    def _delete_by_handle(path: str, expected: Identity) -> None:
+        raise OSError("handle delete is Windows only")
 
 
 def _dir_fd_supported() -> bool:
@@ -83,67 +127,92 @@ class _FdTree:
     def open_dir(self, parent: int, name: str) -> int:
         return os.open(name, _DIR_FLAGS, dir_fd=parent)
 
-    def ref_identity(self, ref: int) -> os.stat_result:
-        return os.fstat(ref)
+    def open_path(self, path: str) -> int:
+        return os.open(path, _DIR_FLAGS)
+
+    def ref_identity(self, ref: int) -> Identity:
+        return identity_of(os.fstat(ref))
 
     def lstat(self, parent: int, name: str) -> os.stat_result:
         return os.lstat(name, dir_fd=parent)
 
+    def identity(self, parent: int, name: str) -> Identity:
+        return identity_of(os.lstat(name, dir_fd=parent))
+
     def listdir(self, ref: int) -> list[str]:
         return os.listdir(ref)
 
-    def unlink(self, parent: int, name: str) -> None:
-        os.unlink(name, dir_fd=parent)
-
-    def rmdir(self, parent: int, name: str) -> None:
-        os.rmdir(name, dir_fd=parent)
+    def delete(self, parent: int, name: str, expected: Identity, is_dir: bool) -> None:
+        if self.identity(parent, name) != expected:
+            raise _Changed()
+        if is_dir:
+            os.rmdir(name, dir_fd=parent)
+        else:
+            os.unlink(name, dir_fd=parent)
 
     def rename(self, src: int, src_name: str, dst: int, dst_name: str) -> None:
         os.rename(src_name, dst_name, src_dir_fd=src, dst_dir_fd=dst)
 
+    def isolation(self, quarantine: int) -> tuple[int, str]:
+        name = f"iso-{uuid.uuid4().hex}"
+        os.mkdir(name, 0o700, dir_fd=quarantine)
+        expected = identity_of(os.lstat(name, dir_fd=quarantine))
+        ref = self.open_dir(quarantine, name)
+        if self.ref_identity(ref) != expected:
+            os.close(ref)
+            raise _Changed()
+        return ref, name
+
+    def remove_isolated(self, isolation: int, name: str, expected: Identity, is_dir: bool) -> int:
+        info = os.lstat(name, dir_fd=isolation)
+        if identity_of(info) != expected or _is_dir(info) != is_dir:
+            raise _Changed()
+        if is_dir:
+            try:
+                os.rmdir(name, dir_fd=isolation)
+            except OSError as error:
+                raise _Changed() from error
+            return 0
+        os.unlink(name, dir_fd=isolation)
+        return info.st_size
+
     def close(self, ref: int) -> None:
         os.close(ref)
-
-
-def _make_writable(path: str) -> None:
-    try:
-        mode = os.lstat(path).st_mode
-        if not stat.S_ISLNK(mode):
-            os.chmod(path, mode | stat.S_IWRITE)
-    except OSError:
-        pass
 
 
 class _PathTree:
     def open_dir(self, parent: str, name: str) -> str:
         return os.path.join(parent, name)
 
-    def ref_identity(self, ref: str) -> os.stat_result:
+    def open_path(self, path: str) -> str:
+        return path
+
+    def ref_identity(self, ref: str) -> Identity:
         info = os.lstat(ref)
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        if not _is_dir(info):
             raise _Changed()
-        return info
+        return path_identity(ref)
 
     def lstat(self, parent: str, name: str) -> os.stat_result:
         return os.lstat(os.path.join(parent, name))
 
+    def identity(self, parent: str, name: str) -> Identity:
+        return path_identity(os.path.join(parent, name))
+
     def listdir(self, ref: str) -> list[str]:
         return os.listdir(ref)
 
-    def _retry(self, action: Callable[[str], None], path: str) -> None:
-        try:
-            action(path)
-        except PermissionError:
-            if sys.platform != "win32":
-                raise
-            _make_writable(path)
-            action(path)
-
-    def unlink(self, parent: str, name: str) -> None:
-        self._retry(os.unlink, os.path.join(parent, name))
-
-    def rmdir(self, parent: str, name: str) -> None:
-        self._retry(os.rmdir, os.path.join(parent, name))
+    def delete(self, parent: str, name: str, expected: Identity, is_dir: bool) -> None:
+        path = os.path.join(parent, name)
+        if sys.platform == "win32":
+            _delete_by_handle(path, expected)
+            return
+        if self.identity(parent, name) != expected:
+            raise _Changed()
+        if is_dir:
+            os.rmdir(path)
+        else:
+            os.unlink(path)
 
     def rename(self, src: str, src_name: str, dst: str, dst_name: str) -> None:
         os.rename(os.path.join(src, src_name), os.path.join(dst, dst_name))
@@ -156,17 +225,23 @@ def _is_dir(info: os.stat_result) -> bool:
     return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
 
 
-def _verify(tree, parent, name: str, manifest: frozenset[Identity], device: int) -> int:
+def _entry(tree, parent, name: str, manifest: frozenset[Identity], device: int):
     info = tree.lstat(parent, name)
-    if identity_of(info) not in manifest:
-        raise _Changed()
     if info.st_dev != device:
         raise _Changed("mount-boundary")
+    identity = tree.identity(parent, name)
+    if identity not in manifest:
+        raise _Changed()
+    return info, identity
+
+
+def _verify(tree, parent, name: str, manifest: frozenset[Identity], device: int) -> int:
+    info, identity = _entry(tree, parent, name, manifest, device)
     count = 1
     if _is_dir(info):
         ref = tree.open_dir(parent, name)
         try:
-            if identity_of(tree.ref_identity(ref)) != identity_of(info):
+            if tree.ref_identity(ref) != identity:
                 raise _Changed()
             for child in tree.listdir(ref):
                 count += _verify(tree, ref, child, manifest, device)
@@ -175,25 +250,46 @@ def _verify(tree, parent, name: str, manifest: frozenset[Identity], device: int)
     return count
 
 
+def _isolated_remove(
+    tree: _FdTree, parent: int, name: str, manifest: frozenset[Identity], device: int, iso: int
+) -> int:
+    info, identity = _entry(tree, parent, name, manifest, device)
+    freed = 0
+    if _is_dir(info):
+        ref = tree.open_dir(parent, name)
+        try:
+            if tree.ref_identity(ref) != identity:
+                raise _Changed()
+            for child in tree.listdir(ref):
+                freed += _isolated_remove(tree, ref, child, manifest, device, iso)
+        finally:
+            tree.close(ref)
+    isolated = uuid.uuid4().hex
+    tree.rename(parent, name, iso, isolated)
+    return freed + tree.remove_isolated(iso, isolated, identity, _is_dir(info))
+
+
 def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int) -> int:
-    info = tree.lstat(parent, name)
-    if identity_of(info) not in manifest or info.st_dev != device:
-        raise _Changed()
+    if isinstance(tree, _FdTree):
+        iso, iso_name = tree.isolation(parent)
+        try:
+            freed = _isolated_remove(tree, parent, name, manifest, device, iso)
+        finally:
+            tree.close(iso)
+        os.rmdir(iso_name, dir_fd=parent)
+        return freed
+    info, identity = _entry(tree, parent, name, manifest, device)
     freed = 0 if _is_dir(info) else info.st_size
     if _is_dir(info):
         ref = tree.open_dir(parent, name)
         try:
-            if identity_of(tree.ref_identity(ref)) != identity_of(info):
+            if tree.ref_identity(ref) != identity:
                 raise _Changed()
             for child in tree.listdir(ref):
                 freed += _remove(tree, ref, child, manifest, device)
         finally:
             tree.close(ref)
-        if identity_of(tree.lstat(parent, name)) != identity_of(info):
-            raise _Changed()
-        tree.rmdir(parent, name)
-    else:
-        tree.unlink(parent, name)
+    tree.delete(parent, name, identity, _is_dir(info))
     return freed
 
 
@@ -206,19 +302,15 @@ def _open_quarantine(tree, real_root: str, device: int):
     info = os.lstat(directory)
     if not _is_dir(info) or info.st_dev != device:
         raise _Changed("quarantine-unusable")
-    if isinstance(tree, _FdTree):
-        ref = os.open(directory, _DIR_FLAGS)
-        if identity_of(os.fstat(ref)) != identity_of(info):
-            os.close(ref)
+    expected = path_identity(directory)
+    ref = tree.open_path(directory)
+    try:
+        if tree.ref_identity(ref) != expected:
             raise _Changed("quarantine-unusable")
-        return ref
-    return directory
-
-
-def _open_parent(tree, path: Path):
-    if isinstance(tree, _FdTree):
-        return os.open(path.parent, _DIR_FLAGS)
-    return str(path.parent)
+    except BaseException:
+        tree.close(ref)
+        raise
+    return ref
 
 
 def _kept(target: str, stage: str, reason: str) -> Outcome:
@@ -246,11 +338,10 @@ def reclaim(
     real_root = os.path.realpath(candidate.root)
     parent = quarantine = None
     try:
-        parent = _open_parent(tree, candidate.path)
-        parent_info = os.fstat(parent) if isinstance(tree, _FdTree) else os.lstat(parent)
-        if identity_of(parent_info) != candidate.parent_identity:
+        parent = tree.open_path(str(candidate.path.parent))
+        if tree.ref_identity(parent) != candidate.parent_identity:
             return _kept(target, "identity", CHANGED)
-        if identity_of(tree.lstat(parent, name)) != candidate.identity:
+        if tree.identity(parent, name) != candidate.identity:
             return _kept(target, "identity", CHANGED)
         quarantine = _open_quarantine(tree, real_root, contained.device)
         try:
@@ -258,13 +349,13 @@ def reclaim(
         except PermissionError:
             return _kept(target, "quarantine", "rename-denied")
         moved = Path(real_root) / QUARANTINE_DIR / qname
-        if identity_of(tree.lstat(quarantine, qname)) != candidate.identity:
+        if tree.identity(quarantine, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
         proof = reprove(moved)
         if not proof.proved:
             _restore(tree, quarantine, qname, parent, name)
             return Outcome(target, proof, "kept")
-        if identity_of(tree.lstat(quarantine, qname)) != candidate.identity:
+        if tree.identity(quarantine, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
         inodes = _verify(tree, quarantine, qname, candidate.manifest, contained.device)
         freed = _remove(tree, quarantine, qname, candidate.manifest, contained.device)
@@ -279,8 +370,8 @@ def reclaim(
         return Outcome(target, ProofResult(Verdict.ERROR, "remove", reason), "error")
     finally:
         for ref in (parent, quarantine):
-            if isinstance(ref, int):
-                os.close(ref)
+            if ref is not None:
+                tree.close(ref)
     return Outcome(target, proof, "removed", inodes, freed)
 
 

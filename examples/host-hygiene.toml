@@ -35,6 +35,11 @@ kind = "owner-root"
 roots = ["tmp"]
 grace_seconds = 60
 
+# Ends processes a dead owner left behind, one proved pid at a time. A process is a
+# candidate only when it runs as the same user, started after the owner (by start token),
+# is still in the owner's session, and its TMPDIR (TEMP or TMP on Windows) equals the
+# owner root. A process without that marker is never signalled; while it is resident in
+# the root, residency alone keeps the root.
 [[class]]
 name = "session-leftovers"
 kind = "owner-process"

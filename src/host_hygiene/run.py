@@ -347,7 +347,7 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
             result.reason = result.reason or f"{name}:{report.reason}"
         if report.status == "deferred" and result.outcome != "failing":
             result.outcome = "partial-deferred"
-        if report.status == "deferred" or ctx.expired():
+        if report.status == "deferred" or (ctx.expired() and index + 1 < len(names)):
             next_index = index if report.status == "deferred" else index + 1
             if result.outcome != "failing":
                 result.outcome = "partial-deferred"

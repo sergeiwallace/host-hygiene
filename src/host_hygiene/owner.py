@@ -44,6 +44,7 @@ class OwnerRecord:
     created_at: float
     producer: str
     sid: int | None = None
+    broker_ref: dict | None = None
 
     def as_json(self) -> dict[str, object]:
         return asdict(self)
@@ -137,14 +138,24 @@ def _write_atomic(path: Path, value: dict[str, object]) -> None:
     os.replace(staging, path)
 
 
-def _record_for(pid: int, label: str, producer: str) -> OwnerRecord:
+def _record_for(pid: int, label: str, producer: str, broker_ref: dict | None = None) -> OwnerRecord:
     if not isinstance(label, str) or LABEL_PATTERN.fullmatch(label) is None:
         raise OwnerError(f"label must match {LABEL_PATTERN.pattern}")
+    if broker_ref is not None and not isinstance(broker_ref, dict):
+        raise OwnerError("broker_ref must be a JSON object")
     found = probe(pid)
     if found.state is not Liveness.ALIVE or found.start_token is None:
         raise OwnerError(f"pid {pid} is not a live readable process ({found.reason})")
     return OwnerRecord(
-        SCHEMA, pid, found.start_token, boot_id(), label, time.time(), producer, session_id(pid)
+        SCHEMA,
+        pid,
+        found.start_token,
+        boot_id(),
+        label,
+        time.time(),
+        producer,
+        session_id(pid),
+        broker_ref,
     )
 
 
@@ -157,14 +168,18 @@ def session_id(pid: int) -> int | None:
         return None
 
 
-def write_record(root: Path, *, pid: int, label: str, producer: str) -> OwnerRecord:
-    record = _record_for(pid, label, producer)
+def write_record(
+    root: Path, *, pid: int, label: str, producer: str, broker_ref: dict | None = None
+) -> OwnerRecord:
+    record = _record_for(pid, label, producer, broker_ref)
     _write_atomic(Path(root) / OWNER_FILE, record.as_json())
     return record
 
 
-def create_root(base: Path, *, label: str, pid: int, producer: str) -> Path:
-    record = _record_for(pid, label, producer)
+def create_root(
+    base: Path, *, label: str, pid: int, producer: str, broker_ref: dict | None = None
+) -> Path:
+    record = _record_for(pid, label, producer, broker_ref)
     root = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{label}-", dir=base))
     _write_atomic(root / OWNER_FILE, record.as_json())
     return root
@@ -187,6 +202,7 @@ def read_record(root: Path) -> OwnerRecord | None:
             created_at=float(value["created_at"]),
             producer=str(value.get("producer", "")),
             sid=value.get("sid"),
+            broker_ref=value.get("broker_ref"),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -194,6 +210,8 @@ def read_record(root: Path) -> OwnerRecord | None:
     if any(isinstance(v, bool) or not isinstance(v, int) for v in ints):
         return None
     if record.boot_id is not None and not isinstance(record.boot_id, str):
+        return None
+    if record.broker_ref is not None and not isinstance(record.broker_ref, dict):
         return None
     if record.sid is not None and (isinstance(record.sid, bool) or not isinstance(record.sid, int)):
         return None

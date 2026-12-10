@@ -10,6 +10,7 @@ from typing import Any
 
 SCHEDULER_RECORD = "scheduler.json"
 DEFERRED_FILE = "deferred.json"
+BACKENDS = ("native", "cron", "hook")
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,6 @@ def backend(config) -> str:
     if config.package.scheduler == "hook":
         return "hook"
     record = scheduler_record(config.package.state_dir)
-    if isinstance(record.value, dict) and record.value.get("backend") in ("native", "hook"):
+    if isinstance(record.value, dict) and record.value.get("backend") in BACKENDS:
         return record.value["backend"]
     return config.package.scheduler

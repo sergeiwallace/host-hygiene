@@ -54,6 +54,9 @@ class PassStatus:
         }
 
 
+DEGRADED = "degraded-no-schedule"
+
+
 @dataclass
 class StatusReport:
     now: float
@@ -62,6 +65,7 @@ class StatusReport:
     passes: list[PassStatus] = field(default_factory=list)
     owner_roots: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    state: str = "scheduled"
 
     def _unhealthy(self, row: PassStatus) -> bool:
         if row.verdict in ("stale", "failing", "unknown"):
@@ -79,6 +83,7 @@ class StatusReport:
             "now": self.now,
             "ok": self.exit_code == 0,
             "backend": self.backend,
+            "state": self.state,
             "installed_at": self.installed_at,
             "passes": [{**p.as_json(), "healthy": not self._unhealthy(p)} for p in self.passes],
             "owner_roots": self.owner_roots,
@@ -183,10 +188,13 @@ def status(config: Config, now: float) -> StatusReport:
         installed_at=float(installed) if isinstance(installed, int | float) else None,
     )
     report.problems.extend(_state_problems(config))
+    if report.backend == "hook" and config.package.scheduler != "hook":
+        report.state = DEGRADED
+        report.problems.append(f"{DEGRADED}: the hook backend is a fallback, nothing is scheduled")
     for item in config.passes.values():
         read = history.recent(f"pass-{item.name}", root=_history_root(config))
         row = _verdict(read.records, item.every_seconds, now)
-        verdict = row.verdict
+        verdict = "unknown" if record.corrupt else row.verdict
         if read.malformed or read.error:
             verdict = "unknown"
             path = _history_root(config) / f"pass-{item.name}.jsonl"

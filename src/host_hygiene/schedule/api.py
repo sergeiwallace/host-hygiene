@@ -11,7 +11,7 @@ def render(config: Config, *, platform: str | None = None) -> dict[str, str]:
     raise NotImplementedError(NOT_BUILT)
 
 
-def install(config: Config) -> dict[str, object]:
+def install(config: Config, *, platform: str | None = None) -> dict[str, object]:
     raise NotImplementedError(NOT_BUILT)
 
 

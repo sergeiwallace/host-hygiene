@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import select
 import signal
@@ -10,6 +11,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import psutil
 
@@ -28,6 +30,8 @@ class ProcessCandidate:
     start_token: int
     root: Path
     klass: str
+    owner_record: dict[str, Any] | None = None
+    fence: dict[str, Any] | None = None
 
 
 def signal_route(platform: str | None = None) -> str:
@@ -80,20 +84,43 @@ def _terminate_pidfd(
         os.close(descriptor)
 
 
+def broker_request(candidate: ProcessCandidate) -> dict[str, Any]:
+    return {
+        "pid": candidate.pid,
+        "start_token": candidate.start_token,
+        "owner": candidate.owner_record,
+    }
+
+
+def _root_unchanged(candidate: ProcessCandidate) -> bool:
+    fence = candidate.fence or {}
+    try:
+        info = os.lstat(candidate.root)
+    except OSError:
+        return False
+    return (info.st_dev, info.st_ino) == (fence.get("st_dev"), fence.get("st_ino"))
+
+
+def _brokered(candidate: ProcessCandidate) -> bool:
+    record = candidate.owner_record or {}
+    return isinstance(record.get("broker_ref"), dict) and candidate.fence is not None
+
+
 def _terminate_broker(
     candidate: ProcessCandidate,
     reprove: Callable[[], ProofResult],
     broker: Sequence[str],
 ) -> Outcome:
     target = f"pid:{candidate.pid}"
-    if not broker:
-        return Outcome(target, refused("signal", "no-broker"), "kept")
     proof = reprove()
     if not proof.proved:
         return Outcome(target, proof, "kept")
+    if not _root_unchanged(candidate):
+        return Outcome(target, refused("identity", "root-changed"), "kept")
     result = run_command(
-        [*broker, str(candidate.pid), str(candidate.start_token)],
+        broker,
         timeout=BROKER_TIMEOUT_SECONDS,
+        stdin_text=json.dumps(broker_request(candidate), sort_keys=True),
     )
     if result.returncode != 0:
         reason = result.reason or f"broker-exit-{result.returncode}"
@@ -185,8 +212,8 @@ def terminate(
     if not proof.proved:
         return Outcome(target, proof, "kept")
     route = signal_route(platform)
-    if route == "broker" and not broker:
-        return Outcome(target, refused("signal", "no-broker"), "kept")
+    if route == "broker" and not (broker and _brokered(candidate)):
+        return Outcome(target, refused("signal", "legacy-unbrokered"), "kept")
     if not apply:
         return Outcome(target, proof, "planned")
     if route == "pidfd":
