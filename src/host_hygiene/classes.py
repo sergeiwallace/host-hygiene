@@ -20,6 +20,7 @@ import psutil
 
 from host_hygiene import measure, owner, process, proof, state
 from host_hygiene.config import ClassConfig, Config
+from host_hygiene.delete import QUARANTINE_DIR
 from host_hygiene.proof import (
     PROVED,
     Candidate,
@@ -188,6 +189,54 @@ def _owner_dead_past_grace(
     if ctx.now - since < klass.grace_seconds:
         return record, refused("owner", "within-grace")
     return record, None
+
+
+class QuarantinePurge:
+    name = "quarantine-purge"
+    kind = "quarantine"
+
+    def __init__(self, roots: list[Path]) -> None:
+        self.roots = roots
+
+    def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
+        for root in self.roots:
+            directory = root / QUARANTINE_DIR
+            try:
+                entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            except OSError:
+                continue
+            for entry in entries:
+                yield Candidate(Path(entry.path), root, self.name)
+
+    def prove(
+        self,
+        candidate: Candidate,
+        ctx: RunContext,
+        *,
+        path: Path | None = None,
+        snapshot: ResidencySnapshot | None = None,
+    ) -> ProofResult:
+        where = path or candidate.path
+        if path is None:
+            newest = _quarantined_at(where)
+            if newest is None:
+                return refused("age", "unknown")
+            if ctx.now - newest < ctx.config.package.quarantine_grace_seconds:
+                return refused("age", "within-grace")
+        refusal = _residency_and_flock(
+            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+        )
+        return refusal or PROVED
+
+
+def _quarantined_at(path: Path) -> float | None:
+    newest = _newest_mtime(path)
+    if newest is None or sys.platform == "win32":
+        return newest
+    try:
+        return max(newest, os.lstat(path).st_ctime)
+    except OSError:
+        return None
 
 
 def _unreadable_detail(found) -> str:
