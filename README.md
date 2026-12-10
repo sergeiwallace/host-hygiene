@@ -189,6 +189,13 @@ Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-rem
 `install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
 pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
+`host-hygiene event` runs the passes before it returns, so it can block for up to the largest
+`grace_seconds` of the `owner-root` and `owner-process` classes plus `event_budget_seconds`
+(the budget alone when no event it drains names an owner still in its grace). An event that
+finds the drain already running returns at once. A hook that must not hold up its caller runs
+the command in the background, for example `host-hygiene event session-end &` in a POSIX shell
+or through `Start-Process` on Windows.
+
 ## Safety contract
 
 - Only `delete.py` removes files and only `process.py` signals processes; a test parses every
@@ -200,6 +207,35 @@ pass's `on` list; `host-hygiene event <kind>` then runs that pass.
   the proofs are run again, and each descendant is renamed into a fresh 0700 isolation dir,
   compared with the manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
   the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
+- The move into quarantine goes relative to the holder dir's open handle, never its path: a
+  directory fd on POSIX, and on Windows a handle opened without delete sharing and passed as
+  `RootDirectory` to `NtSetInformationFile(FileRenameInformation)` on the candidate's own
+  handle. On Windows the open handle blocks delete sharing, so the holder cannot be moved or
+  replaced while the rename runs. On POSIX nothing stops another process of the same user
+  from moving the holder out of the root and putting a link at its path, and the move then
+  lands wherever the holder went. That is detected afterwards: once the move is done, and
+  again before anything is removed, each level is compared by name against its held handle
+  (the quarantine dir inside the root, the holder inside the quarantine dir). If a level
+  differs, the candidate is moved back to its original name in its held parent without
+  replacing anything and kept as `identity/holder-moved`. If that move back fails, it is kept
+  with `moved_to`, read from the held handle (`/proc/self/fd` on Linux, `F_GETPATH` on macOS,
+  `GetFinalPathNameByHandleW` on Windows), or `unresolved:<error>` when that cannot be read.
+  Every refused move keeps the candidate in place and puts the OS error in the outcome's
+  `detail` (the failing call and its errno, Windows error or NTSTATUS): a holder that cannot be
+  opened and identity-checked is `quarantine/holder-unverified`, a denied move is
+  `quarantine/rename-denied`, any other failed rename is `quarantine/rename-failed`, and a
+  candidate that vanished is `identity/vanished`. Every outcome with `moved_to` stays in the
+  class report's details.
+- The re-proof reads the quarantined entry through the holder's held fd on Linux
+  (`/proc/self/fd/<fd>/<name>`), so a tree swapped in at the holder's path while it runs is not
+  what it reads. On macOS it reads the path `F_GETPATH` returns for that fd, and on Windows the
+  holder's path. On those two a holder swapped and swapped back while the re-proof runs is not
+  detected; the removal itself still goes through the held handles and the manifest.
+- A failed re-proof moves the candidate back without replacing anything: `renameat2` with
+  `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS, and a rename with
+  `ReplaceIfExists` off on Windows. An entry created at the original name in the meantime
+  survives, and the candidate stays in quarantine with `identity/restore-target-exists` and a
+  `moved_to` read from the held handle.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
@@ -230,12 +266,13 @@ under a reap root, and a matching process is then ignored for every root. Measur
 processes `status` names on the host first, and list only those you have checked, each by
 exact path. An OS update that adds a new agent does not get trusted silently: it shows up in
 `status` as a named unreadable process until you add it. The default is empty, and an entry
-takes one of two forms:
+takes one of three forms:
 
 ```toml
 residency_unreadable_allow = [
   { exe = "/usr/libexec/lsd" },
   { name = "sshd", root_parent = "sshd" },
+  { name = "(sd-pam)", parent_exe = "/usr/lib/systemd/systemd", started_within_seconds = 2 },
 ]
 ```
 
@@ -246,16 +283,29 @@ residency_unreadable_allow = [
   1) runs as root, has the `root_parent` name, and started before the process, read from the
   same process table. This form exists because a non-dumpable process hides its executable
   too.
+- `name` with `parent_exe` and `started_within_seconds` matches when the process has that name;
+  its parent (never pid 1) has a readable executable that resolves to exactly `parent_exe`, a
+  path owned by root and not writable by the running user (on macOS also SIP-restricted); and
+  the process started no more than `started_within_seconds` after its parent, both start times
+  read from the same process table. It covers a same-user helper whose parent is not root. The
+  systemd user manager's PAM helper, `(sd-pam)`, is one: it runs as the user, is non-dumpable,
+  so its executable and open files are unreadable, and its parent is `systemd --user`, started
+  from a readable root-owned `/usr/lib/systemd/systemd` a fraction of a second earlier. Neither
+  other form can match it, so without an entry it keeps every root on such a host. The start
+  window matters because the name alone proves nothing: any later same-user process started
+  under the same manager could rename itself and turn off dumping, and only its late start
+  tells it apart. `config check` accepts a window from 0 to 10 seconds and an absolute
+  `parent_exe`; measure the gap on the host and keep the window small.
 
-A bare name, a `name` without `root_parent`, or any other key fails `config check`. Each OS
-has its own rule:
+A bare name, a `name` alone, or any other key fails `config check`. Each OS has its own rule:
 
-- Linux: both forms. `exe` needs a root-owned file the user cannot write.
-- macOS: both forms. `exe` also needs the SIP `restricted` flag on the file.
+- Linux: all three forms. `exe` and `parent_exe` need a root-owned file the user cannot write.
+- macOS: all three forms. `exe` and `parent_exe` also need the SIP `restricted` flag on the file.
 - Windows: only `exe`. The file must be owned by SYSTEM, Administrators or TrustedInstaller,
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
-  the entry. `name`/`root_parent` fails `config check`. The template has no Windows example:
-  `svchost.exe`, for one, hosts per-user services and must not be listed.
+  the entry. `name`/`root_parent` and `name`/`parent_exe` fail `config check`. The template
+  has no Windows example: `svchost.exe`, for one, hosts per-user services and must not be
+  listed.
 
 The template's macOS examples are exact paths measured on one Mac with macOS 27, each checked
 as root-owned, not user-writable and SIP-restricted, with a realpath equal to the path. Paths

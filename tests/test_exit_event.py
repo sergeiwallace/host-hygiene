@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
+import types
 
 import pytest
 from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
 
 from host_hygiene import owner, pytest_plugin, trigger
 from host_hygiene.cli import main
+from host_hygiene.state import single_flight
 
 GRACE = 1.0 * TIME_SCALE
 NO_BROKER_ON_MACOS = "macOS: no race-free process handle; signalling needs a broker"
@@ -127,6 +130,46 @@ def test_given_a_sleep_that_wakes_before_the_wall_clock_then_the_event_still_rea
     assert not root.exists()
 
 
+class _CoarseClocks:
+    tick = 1 / 64
+
+    def __init__(self) -> None:
+        self.now = 0.0001
+        self.sleeps = 0
+
+    def _floor(self, value: float) -> float:
+        return math.floor(value / self.tick) * self.tick
+
+    def time(self) -> float:
+        return self._floor(self.now)
+
+    def monotonic(self) -> float:
+        return self._floor(self.now + self.tick - 0.0002)
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps += 1
+        assert self.sleeps < 100
+        self.now += max(seconds - 0.0003, 0.0)
+
+    def get_clock_info(self, _name: str):
+        return types.SimpleNamespace(resolution=self.tick)
+
+
+def test_given_coarse_out_of_phase_clocks_when_the_grace_is_waited_then_the_pass_sees_it_passed(
+    monkeypatch,
+):
+    clocks = _CoarseClocks()
+    monkeypatch.setattr(trigger, "time", clocks)
+    since = clocks.time()
+
+    grace = 1.0
+
+    trigger._wait_for_grace([{"ready": since + grace}], grace)
+
+    assert not clocks.time() - since < grace
+    assert clocks.now - 0.0001 <= grace + 3 * clocks.tick
+
+
 def test_given_an_owner_still_alive_then_the_event_neither_waits_nor_reaps(setup, children, capsys):
     _write(setup)
     root, process = _pytest_root(setup, children)
@@ -173,6 +216,29 @@ def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, 
     assert not second_root.exists()
 
 
+def test_given_a_busy_worker_then_a_queued_and_a_coalesced_exit_event_each_return_at_once(
+    setup, children, capsys
+):
+    long_grace = 30 * TIME_SCALE
+    _write(setup, grace=long_grace, process_grace=long_grace)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+    quick = 2 * TIME_SCALE
+    replies = []
+
+    with single_flight(setup.state / "events" / "worker.lock") as held:
+        assert held
+        for _ in range(2):
+            replies.append(_event(capsys, setup, process.pid))
+
+    assert [(code, value["status"], value["reason"]) for code, value, _ in replies] == [
+        (0, "queued", "worker-busy"),
+        (0, "coalesced", "worker-busy"),
+    ]
+    assert all(elapsed < quick for _, _, elapsed in replies)
+    assert root.exists()
+
+
 @pytest.mark.skipif(sys.platform == "darwin", reason=NO_BROKER_ON_MACOS)
 def test_given_an_owner_process_grace_longer_than_the_root_grace_then_the_event_still_reaps(
     setup, children, capsys
@@ -214,7 +280,7 @@ def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(se
 def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_deadline(
     setup, children, capsys
 ):
-    grace, budget = 2 * GRACE, 0.5 * TIME_SCALE
+    grace, budget = 2 * GRACE, 1.0 * TIME_SCALE
     setup.write(ROOT_ONLY_PASS.format(grace=grace))
     text = setup.file.read_text().replace(
         "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
@@ -244,11 +310,13 @@ def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_dea
     assert ended - started < grace + budget + 0.5 * TIME_SCALE
     assert not first_root.exists()
     drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
-    ran_again = len(drained[0]["passes"]) == 2
-    pending = setup.state / "events" / "pending"
-    left_queued = pending.is_dir() and any(pending.iterdir())
-    deferred = trigger.read_deferred(setup.load()) == ["fast"]
-    assert not third_root.exists() or ran_again or left_queued or deferred
+    assert [(p["pass"], p["outcome"]) for p in drained[0]["passes"]] == [
+        ("fast", "completed"),
+        ("fast", "deferred"),
+    ]
+    assert third_root.exists()
+    assert not any((setup.state / "events" / "pending").iterdir())
+    assert trigger.read_deferred(setup.load()) == ["fast"]
     marks = json.loads((setup.state / "owner-dead-since.json").read_text())
     assert any(key.startswith(f"{third.pid}:") for key in marks)
 

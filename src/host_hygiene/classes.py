@@ -188,7 +188,7 @@ class ClassReport:
             if outcome.action == "error":
                 self.status = "failing"
                 self.reason = f"{outcome.proof.stage}/{outcome.proof.reason}"
-        if len(self.details) < DETAIL_LIMIT:
+        if len(self.details) < DETAIL_LIMIT or outcome.moved_to is not None:
             self.details.append(outcome.as_json())
 
     def as_json(self) -> dict[str, Any]:

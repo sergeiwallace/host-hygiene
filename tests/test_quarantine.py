@@ -238,7 +238,7 @@ def test_given_a_symlinked_quarantine_entry_then_its_target_is_never_followed(se
 
     assert (outside / "keep.txt").read_text() == "keep"
     report = _purge_report(result)
-    assert report["reclaimed"] + sum(report["refused"].values()) == 1
+    assert (report["reclaimed"], report["refused"]) == (0, {"containment/symlink-out-of-root": 1})
 
 
 def test_given_a_symlinked_quarantine_dir_then_the_purge_does_not_follow_it(setup, monkeypatch):
@@ -304,7 +304,7 @@ def test_given_a_junction_as_a_quarantine_entry_then_nothing_outside_the_root_is
     assert sorted(os.listdir(outside)) == ["keep.txt"]
     assert (outside / "keep.txt").read_text() == "keep"
     report = _purge_report(result)
-    assert report["reclaimed"] + sum(report["refused"].values()) == 1
+    assert (report["reclaimed"], report["refused"]) == (0, {"containment/symlink-out-of-root": 1})
 
 
 @WINDOWS_ONLY
@@ -329,22 +329,31 @@ def test_given_the_quarantine_holder_swapped_for_a_junction_then_nothing_leaves_
 ):
     setup.write(OWNER_ROOT_PASS)
     outside = _outside(setup)
-    root, owner_process = dead_owner_root(setup, children)
-    (root / "data.txt").write_text("data")
-    children.stop(owner_process)
+    roots = []
+    for label in ("first", "second"):
+        root, owner_process = dead_owner_root(setup, children, label)
+        (root / "data.txt").write_text("data")
+        children.stop(owner_process)
+        roots.append(root)
     real_isolation = delete._PathTree.isolation
+    swaps = []
 
-    def swapped(self, quarantine, prefix="iso"):
+    def swap_the_first_holder(self, quarantine, prefix="iso"):
         ref, name, identity = real_isolation(self, quarantine, prefix)
-        if prefix == delete.HOLDER_PREFIX:
+        if prefix == delete.HOLDER_PREFIX and not swaps:
             os.rmdir(ref)
             _junction(Path(ref), outside)
+            swaps.append(ref)
         return ref, name, identity
 
-    monkeypatch.setattr(delete._PathTree, "isolation", swapped)
+    monkeypatch.setattr(delete._PathTree, "isolation", swap_the_first_holder)
 
     result = run_pass(setup.load(), "fast")
 
     assert sorted(os.listdir(outside)) == ["keep.txt"]
-    assert (root / "data.txt").read_text() == "data"
-    assert result.classes[0]["refused"] == {"identity/changed-after-proof": 1}
+    assert len(swaps) == 1
+    left = [root for root in roots if root.exists()]
+    assert len(left) == 1, result.classes[0]["details"]
+    assert (left[0] / "data.txt").read_text() == "data"
+    assert result.classes[0]["reclaimed"] == 1
+    assert result.classes[0]["refused"] == {"quarantine/holder-unverified": 1}

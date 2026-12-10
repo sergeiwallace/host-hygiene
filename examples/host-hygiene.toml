@@ -20,6 +20,13 @@ pre_run = []
 #                                             or TrustedInstaller), not writable by you, and
 #                                             on macOS SIP-restricted
 #   { name = "sshd", root_parent = "sshd" }  its parent is an older root-owned sshd (Linux, macOS)
+#   { name = "x", parent_exe = "/abs/path", started_within_seconds = 2 }
+#                                             its parent (never pid 1) runs exactly that
+#                                             root-owned, not user-writable executable, and it
+#                                             started at most 2 seconds (0 to 10) after that
+#                                             parent (Linux, macOS)
+# Linux example, the systemd user manager's PAM helper:
+#   { name = "(sd-pam)", parent_exe = "/usr/lib/systemd/systemd", started_within_seconds = 2 },
 # macOS examples, exact paths:
 #   { exe = "/usr/bin/login" },
 #   { exe = "/usr/libexec/lsd" },

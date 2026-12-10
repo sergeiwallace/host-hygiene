@@ -171,6 +171,7 @@ class Outcome:
     action: Literal["removed", "planned", "kept", "terminated", "killed", "error"]
     inodes: int = 0
     bytes_freed: int = 0
+    moved_to: str | None = None
 
     @property
     def reclaimed(self) -> bool:
@@ -183,6 +184,7 @@ class Outcome:
             **self.proof.as_json(),
             "inodes": self.inodes,
             "bytes_freed": self.bytes_freed,
+            **({"moved_to": self.moved_to} if self.moved_to is not None else {}),
         }
 
 
@@ -426,6 +428,8 @@ class AllowEntry:
     exe: str = ""
     name: str = ""
     root_parent: str = ""
+    parent_exe: str = ""
+    started_within_seconds: float = 0.0
 
 
 def _root_owned_unwritable(path: str) -> bool:
@@ -470,19 +474,29 @@ def _file_flags(path: str) -> int:
     return getattr(os.stat(path), "st_flags", 0)
 
 
-def _parent_matches(
-    process: psutil.Process, entry: AllowEntry, table: dict[int, psutil.Process]
-) -> bool:
+def _named_child(
+    process: psutil.Process, name: str, table: dict[int, psutil.Process]
+) -> tuple[psutil.Process, float] | None:
     try:
-        if process.name() != entry.name:
-            return False
+        if process.name() != name:
+            return None
         parent_pid = process.ppid()
         started = process.create_time()
     except psutil.Error:
-        return False
+        return None
     parent = table.get(parent_pid)
     if parent_pid in (0, 1) or parent is None:
+        return None
+    return parent, started
+
+
+def _parent_matches(
+    process: psutil.Process, entry: AllowEntry, table: dict[int, psutil.Process]
+) -> bool:
+    found = _named_child(process, entry.name, table)
+    if found is None:
         return False
+    parent, started = found
     try:
         return (
             parent.uids().real == 0
@@ -493,6 +507,22 @@ def _parent_matches(
         return False
 
 
+def _parent_exe_matches(
+    process: psutil.Process, entry: AllowEntry, table: dict[int, psutil.Process]
+) -> bool:
+    found = _named_child(process, entry.name, table)
+    if found is None:
+        return False
+    parent, started = found
+    if not _exe_matches(parent, entry.parent_exe):
+        return False
+    try:
+        parent_started = parent.create_time()
+    except psutil.Error:
+        return False
+    return parent_started <= started <= parent_started + entry.started_within_seconds
+
+
 def _allowed(
     process: psutil.Process, allow: tuple[AllowEntry, ...], table: dict[int, psutil.Process]
 ) -> bool:
@@ -500,6 +530,8 @@ def _allowed(
         if entry.exe and _exe_matches(process, entry.exe):
             return True
         if entry.name and entry.root_parent and _parent_matches(process, entry, table):
+            return True
+        if entry.name and entry.parent_exe and _parent_exe_matches(process, entry, table):
             return True
     return False
 

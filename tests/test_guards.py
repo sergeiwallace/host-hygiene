@@ -13,7 +13,11 @@ SIGNALLER_NAMES = SIGNALLERS | {"TerminateProcess"}
 SELECTORS = {"name", "cmdline"}
 PATTERN_TOOLS = {"pkill", "pgrep", "killall", "taskkill"}
 SANCTIONED_ENTRIES = {("process", "terminate")}
-RESIDENCY_NAME_READS = {("proof.py", "_parent_matches"), ("proof.py", "_label")}
+RESIDENCY_NAME_READS = {
+    ("proof.py", "_named_child"),
+    ("proof.py", "_parent_matches"),
+    ("proof.py", "_label"),
+}
 
 
 def _modules():

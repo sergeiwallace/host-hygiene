@@ -14,7 +14,8 @@ from typing import Any
 
 from host_hygiene import classes, health, state
 from host_hygiene.config import Config
-from host_hygiene.run import PassResult, record, run_pass, single_flight
+from host_hygiene.run import PassResult, record, run_pass
+from host_hygiene.state import single_flight
 
 SCHEMA = 1
 LOCK_SECONDS = 1.5
@@ -164,10 +165,11 @@ def _wait_for_grace(items: list[dict], allowance: float) -> float:
     if not readies:
         return 0.0
     target = max(readies)
+    tick = sum(time.get_clock_info(clock).resolution for clock in ("time", "monotonic"))
     started = time.monotonic()
-    limit = started + allowance
-    while (delay := min(target - time.time(), limit - time.monotonic())) > 0:
-        time.sleep(delay)
+    limit = started + allowance + tick
+    while (now := time.time()) <= target and (left := limit - time.monotonic()) > 0:
+        time.sleep(min(max(target - now, tick), left))
     return time.monotonic() - started
 
 
