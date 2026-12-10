@@ -603,6 +603,56 @@ def _verify(tree, parent, name: str, manifest: frozenset[Identity], device: int)
     return count
 
 
+def _grant(fd: int, identity: Identity, device: int, bits: int) -> int | None:
+    if sys.platform == "win32":
+        return None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or identity_of(info) != identity
+        or info.st_dev != device
+        or info.st_uid != os.geteuid()
+    ):
+        return None
+    mode = stat.S_IMODE(info.st_mode)
+    if mode | bits == mode:
+        return None
+    try:
+        os.fchmod(fd, mode | bits)
+    except OSError:
+        return None
+    return mode
+
+
+@dataclass
+class _RootGrant:
+    fd: int | None = None
+    mode: int | None = None
+
+    def take(self, tree, parent, name: str, identity: Identity, device: int) -> None:
+        if not isinstance(tree, _FdTree):
+            return
+        try:
+            self.fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+        except OSError:
+            return
+        self.mode = _grant(self.fd, identity, device, stat.S_IWUSR)
+
+    def restore(self) -> None:
+        if self.fd is not None and self.mode is not None:
+            with contextlib.suppress(OSError):
+                os.fchmod(self.fd, self.mode)
+        self.mode = None
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = None
+
+
 def _isolated_remove(
     tree: _FdTree, parent: int, name: str, manifest: frozenset[Identity], device: int, iso: int
 ) -> int:
@@ -613,6 +663,7 @@ def _isolated_remove(
         try:
             if tree.ref_identity(ref) != identity:
                 raise _Changed()
+            _grant(ref, identity, device, stat.S_IRWXU)
             for child in tree.listdir(ref):
                 freed += _isolated_remove(tree, ref, child, manifest, device, iso)
         finally:
@@ -693,6 +744,8 @@ def reclaim(
     qname = uuid.uuid4().hex
     real_root = os.path.realpath(candidate.root)
     parent = root = quarantine = holder = None
+    grant = _RootGrant()
+    removing = False
     try:
         parent = tree.open_path(str(candidate.path.parent))
         if tree.ref_identity(parent) != candidate.parent_identity:
@@ -707,7 +760,7 @@ def reclaim(
         chain = ((root, QUARANTINE_DIR, quarantined), (quarantine, hname, held))
         back = _Back(tree, holder, qname, parent, candidate, name, target)
         try:
-            kept = _move_to_holder(back, held, chain)
+            kept = _move_to_holder(back, held, chain, grant, contained.device)
         except _MoveRefused as refusal:
             _drop_holder(tree, quarantine, hname, held)
             return _kept(target, "quarantine", refusal.reason, refusal.detail)
@@ -739,6 +792,7 @@ def reclaim(
         if not _holder_intact(tree, chain):
             return back.run(lambda: _held_location(tree, holder, held, qname))
         inodes = _verify(tree, holder, qname, candidate.manifest, contained.device)
+        removing = True
         freed = _remove(tree, holder, qname, candidate.manifest, contained.device)
         _drop_holder(tree, quarantine, hname, held)
     except _Changed as change:
@@ -753,6 +807,9 @@ def reclaim(
         reason = f"os-{getattr(error, 'winerror', None) or error.errno}"
         return Outcome(target, ProofResult(Verdict.ERROR, "remove", reason), "error")
     finally:
+        if not removing:
+            grant.restore()
+        grant.close()
         for ref in (parent, holder, quarantine, root):
             if ref is not None:
                 tree.close(ref)
@@ -824,10 +881,13 @@ class _Back:
         return _kept(self.target, "identity", HOLDER_MOVED)
 
 
-def _move_to_holder(back: _Back, held: Identity, chain) -> Outcome | None:
+def _move_to_holder(
+    back: _Back, held: Identity, chain, grant: _RootGrant, device: int
+) -> Outcome | None:
     tree = back.tree
     pin = tree.pin(back.holder, held)
     try:
+        grant.take(tree, back.parent, back.name, back.candidate.identity, device)
         tree.move_into(back.parent, back.name, back.candidate.identity, pin, back.qname)
         if _holder_intact(tree, chain):
             return None
