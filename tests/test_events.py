@@ -99,7 +99,7 @@ def test_given_two_events_for_the_same_source_when_queued_then_they_coalesce(set
 def test_given_a_busy_worker_when_an_event_arrives_then_it_is_queued_for_that_worker(setup):
     setup.write(OWNER_ROOT_PASS)
     config = setup.load()
-    from host_hygiene.run import single_flight
+    from host_hygiene.state import single_flight
 
     with single_flight(trigger.events_root(config) / "worker.lock") as held:
         assert held

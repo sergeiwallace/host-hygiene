@@ -14,7 +14,8 @@ from typing import Any
 
 from host_hygiene import classes, health, state
 from host_hygiene.config import Config
-from host_hygiene.run import PassResult, record, run_pass, single_flight
+from host_hygiene.run import PassResult, record, run_pass
+from host_hygiene.state import single_flight
 
 SCHEMA = 1
 LOCK_SECONDS = 1.5
