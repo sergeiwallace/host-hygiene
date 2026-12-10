@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -179,6 +180,102 @@ def test_given_an_exe_entry_at_a_user_writable_path_then_the_root_is_kept(setup,
     root, report = _run(setup, children, _entry("exe", str(exe)))
 
     _kept(root, report)
+
+
+def _spy_write_check(monkeypatch) -> list:
+    from host_hygiene import winsec
+
+    seen = []
+    real = winsec._user_can_write
+
+    def spy(*args):
+        seen.append(real(*args))
+        return seen[-1]
+
+    monkeypatch.setattr(winsec, "_user_can_write", spy)
+    return seen
+
+
+def _owner_passes(monkeypatch) -> None:
+    from host_hygiene import winsec
+
+    monkeypatch.setattr(winsec, "_trusted_owner", lambda *args: True)
+
+
+def _local_copy(setup) -> str:
+    exe = setup.tmp_path / "helper.exe"
+    shutil.copyfile(_windows_cmd(), exe)
+    return str(exe.resolve())
+
+
+@WINDOWS_ONLY
+def test_given_a_trusted_owner_and_a_user_writable_exe_then_the_write_check_keeps_the_root(
+    setup, children, source, monkeypatch
+):
+    exe = _local_copy(setup)
+    _owner_passes(monkeypatch)
+    seen = _spy_write_check(monkeypatch)
+    source(_child(exe=exe), _parent())
+
+    root, report = _run(setup, children, _entry("exe", exe))
+
+    _kept(root, report)
+    assert seen and all(answer is True for answer in seen)
+
+
+@WINDOWS_ONLY
+def test_given_a_trusted_owner_and_an_exe_the_user_cannot_write_then_the_entry_matches(
+    setup, children, source, monkeypatch
+):
+    exe = _local_copy(setup)
+    subprocess.run(
+        ["icacls", exe, "/inheritance:r", "/grant:r", "*S-1-1-0:(R)", "*S-1-3-4:(R)"],
+        check=True,
+        capture_output=True,
+    )
+    _owner_passes(monkeypatch)
+    seen = _spy_write_check(monkeypatch)
+    source(_child(exe=exe), _parent())
+
+    root, report = _run(setup, children, _entry("exe", exe))
+
+    assert seen and all(answer is False for answer in seen)
+    assert not root.exists()
+    assert report["reclaimed"] == 1
+
+
+def _file_owner(path: str) -> str:
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{path}').Owner"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return done.stdout.strip()
+
+
+@WINDOWS_ONLY
+def test_given_a_file_created_by_this_runner_then_the_owner_check_follows_its_real_owner(
+    tmp_path, monkeypatch
+):
+    import ctypes
+
+    from host_hygiene import winsec
+
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        pytest.skip("the runner is not elevated, so its files are owned by the user")
+    created = tmp_path / "made.bin"
+    created.write_bytes(b"x")
+    made = str(created.resolve())
+    monkeypatch.setattr(winsec, "_user_can_write", lambda *args: False)
+
+    owner = _file_owner(made)
+
+    if owner.casefold() == "builtin\\administrators":
+        assert winsec.trusted_exe(made)
+    else:
+        assert owner.casefold() == psutil.Process().username().casefold()
+        assert not winsec.trusted_exe(made)
 
 
 def test_given_an_exe_entry_and_an_unreadable_exe_then_the_root_is_kept(setup, children, source):
