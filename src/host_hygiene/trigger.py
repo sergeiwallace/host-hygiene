@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from host_hygiene import health, state
+from host_hygiene import classes, health, state
 from host_hygiene.config import Config
 from host_hygiene.run import PassResult, record, run_pass, single_flight
 
@@ -110,7 +110,9 @@ def _dirs(root: Path) -> dict[str, Path]:
     return dirs
 
 
-def _persist(kind: str, source: str, root: Path, instant: float) -> TriggerResult:
+def _persist(
+    kind: str, source: str, root: Path, instant: float, ready: float | None = None
+) -> TriggerResult:
     name = item_name(kind, source)
     dirs = _dirs(root)
     with single_flight(root / "queue.lock", wait_seconds=LOCK_SECONDS) as held:
@@ -127,6 +129,8 @@ def _persist(kind: str, source: str, root: Path, instant: float) -> TriggerResul
                 "last": instant,
                 "count": 1,
             }
+            if ready is not None:
+                item["ready"] = ready
             status = "queued"
         else:
             item = {
@@ -135,9 +139,28 @@ def _persist(kind: str, source: str, root: Path, instant: float) -> TriggerResul
                 "last": max(float(existing.get("last", instant)), instant),
                 "count": int(existing.get("count", 1)) + 1,
             }
+            readies = [r for r in (_ready(existing), ready) if r is not None]
+            if readies:
+                item["ready"] = max(readies)
             status = "coalesced"
         _write_atomic(dirs["staging"] / name, target, item)
     return TriggerResult(status, kind, key=name, count=int(item["count"]))
+
+
+def _ready(item: dict) -> float | None:
+    value = item.get("ready")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def _wait_for_grace(items: list[dict], deadline: float) -> None:
+    readies = [r for r in (_ready(item) for item in items) if r is not None]
+    if not readies:
+        return
+    delay = min(max(readies) - time.time(), deadline - time.monotonic())
+    if delay > 0:
+        time.sleep(delay)
 
 
 def _claim(root: Path, dirs: dict[str, Path]) -> list[dict]:
@@ -223,16 +246,19 @@ def _run_due(
 def drain(config: Config, *, deadline: float, now: float | None = None) -> tuple[str, list]:
     root = events_root(config)
     dirs = _dirs(root)
-    ran: set[str] = set()
     results: list[dict[str, Any]] = []
     with single_flight(root / "worker.lock") as held:
         if not held:
             return "worker-busy", results
         for _ in range(MAX_CLAIM_ROUNDS):
+            if time.monotonic() >= deadline:
+                break
             items = _claim(root, dirs)
             if not items:
                 break
+            _wait_for_grace(items, deadline)
             kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
+            ran: set[str] = set()
             due = _due(config, kinds, ran, time.time() if now is None else now)
             _run_due(config, due, ran, deadline, results)
     return "drained", results
@@ -263,7 +289,8 @@ def on_event(
     origin = source or path or (f"pid:{pid}" if pid is not None else "none")
     instant = time.time() if now is None else now
     try:
-        result = _persist(kind, origin, events_root(config), instant)
+        ready = classes.record_exit(config, pid=pid, path=path, instant=instant)
+        result = _persist(kind, origin, events_root(config), instant, ready)
     except OSError as error:
         reason = errno.errorcode.get(error.errno or 0, "io-error")
         return TriggerResult("persist-failed", kind, reason=reason)
