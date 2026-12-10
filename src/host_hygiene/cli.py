@@ -152,15 +152,30 @@ def _unavailable(result: Any) -> str | None:
     return None
 
 
+def _fallback_failure(result: Any) -> str | None:
+    if not isinstance(result, dict):
+        return "no result"
+    unavailable = _unavailable(result)
+    if unavailable is not None:
+        return unavailable
+    if result.get("exit_code", 0) != 0 or result.get("state") not in ("installed", "unchanged"):
+        reason = result.get("reason") or ""
+        return f"{result.get('state', 'failed')}: {reason}" if reason else str(result.get("state"))
+    return None
+
+
 def _native_fallback(config: Config, kind: str) -> str | None:
     if kind == "hook":
         _write_record(config, "hook", "fallback")
         return "fallback-hook"
     try:
         result = schedule_api.install(config, platform="cron")
-    except (NotImplementedError, OSError, RuntimeError, ValueError):
+    except (NotImplementedError, OSError, RuntimeError, ValueError) as error:
+        print(f"host-hygiene: fallback cron failed: {error}", file=sys.stderr)
         return None
-    if _unavailable(result) is not None:
+    failure = _fallback_failure(result)
+    if failure is not None:
+        print(f"host-hygiene: fallback cron failed: {failure}", file=sys.stderr)
         return None
     _write_record(config, "cron", "fallback")
     return "fallback-cron"

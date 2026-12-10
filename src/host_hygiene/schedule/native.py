@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ from host_hygiene.schedule.model import (
 from host_hygiene.schedule.windows import WindowsBackend
 
 COMMAND_TIMEOUT_SECONDS = 60
+LINGER_DIR = Path("/var/lib/systemd/linger")
 
 
 def subprocess_runner(argv: Sequence[str]) -> CommandResult:
@@ -57,6 +59,18 @@ def set_runner(runner: Runner) -> Runner:
     previous = _runner
     _runner = runner
     return previous
+
+
+def linux_lingering() -> bool | None:
+    user = getpass.getuser()
+    result = _runner(("loginctl", "show-user", user, "--property=Linger"))
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            if line.startswith("Linger="):
+                return line.split("=", 1)[1].strip() == "yes"
+    if LINGER_DIR.is_dir():
+        return (LINGER_DIR / user).exists()
+    return None
 
 
 def current_platform() -> Platform:
@@ -128,13 +142,15 @@ def _reconcile(
                 if spec.name not in changed_names:
                     changed_names.append(spec.name)
 
-    if not pending and not stale_paths:
+    if not pending and not stale_paths and not passes:
         return InstallResult("unchanged")
 
     probe = backend.probe()
     reachable = _runner(probe)
     if reachable.returncode != 0:
         return InstallResult("unavailable", reason=describe_failure(probe, reachable))
+    if not pending and not stale_paths:
+        return InstallResult("unchanged")
 
     written = tuple(str(path) for path in pending)
     removed = tuple(str(path) for path in stale_paths)

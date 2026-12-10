@@ -17,6 +17,10 @@ CRON = "cron"
 EXIT_FAILED = 1
 EXIT_UNAVAILABLE = 3
 RUNNING = ("installed", "unchanged")
+LINGER_WARNING = (
+    "linger is off for this user: systemd user timers stop at logout;"
+    " run `loginctl enable-linger` to keep them running"
+)
 
 
 def pass_specs(config: Config) -> tuple[PassSpec, ...]:
@@ -75,17 +79,38 @@ def render(config: Config, *, platform: str | None = None) -> dict[str, str]:
     return native.render(pass_specs(config), target)
 
 
+def _install_cron(config: Config) -> dict[str, Any]:
+    specs = pass_specs(config)
+    cron.render_lines(specs)
+    reachable = cron.read()
+    if reachable.reason:
+        return _result(CRON, CRON, InstallResult("unavailable", reason=reachable.reason))
+    retired = native.remove()
+    if retired.state not in ("removed", "unchanged"):
+        refused = InstallResult(
+            "failed",
+            reason="native units this package installed are still on disk and could not be"
+            f" removed, so cron does not take over: {retired.reason}",
+        )
+        return _result(CRON, CRON, refused, retired=_retired(retired))
+    return _result(CRON, CRON, cron.install(specs), retired=_retired(retired))
+
+
 def install(config: Config, *, platform: str | None = None) -> dict[str, Any]:
     target = _target(config, platform)
     if target == CRON:
-        result = cron.install(pass_specs(config))
-        if result.state not in RUNNING:
-            return _result(CRON, CRON, result)
-        return _result(CRON, CRON, result, retired=_retired(native.remove()))
+        return _install_cron(config)
     result = native.install(pass_specs(config), target)
     if result.state not in RUNNING or target == "windows":
         return _result("native", target, result)
-    return _result("native", target, result, retired=_retired(cron.remove()))
+    retired = cron.remove()
+    value = _result("native", target, result, retired=_retired(retired))
+    if retired.state == "failed":
+        value.update(
+            exit_code=EXIT_FAILED,
+            reason=f"native units installed, but the old crontab lines remain: {retired.reason}",
+        )
+    return value
 
 
 def remove(config: Config) -> dict[str, Any]:
@@ -98,6 +123,13 @@ def remove(config: Config) -> dict[str, Any]:
 def _status_value(
     config: Config, backend: str, platform: str, rows: list[PassStatus], reason: str
 ) -> dict[str, Any]:
+    value: dict[str, Any] = {"backend": backend, "platform": platform, "warnings": []}
+    if reason:
+        value["passes"] = [
+            asdict(PassStatus(name, "", False, "unknown", reason)) for name in config.passes
+        ]
+        value.update(state="unknown", reason=reason, exit_code=EXIT_FAILED)
+        return value
     found = {row.name: row for row in rows}
     passes = [asdict(row) for row in rows]
     missing = [name for name in config.passes if name not in found]
@@ -105,10 +137,8 @@ def _status_value(
         asdict(PassStatus(name, "", False, "not-installed", "no unit for this pass"))
         for name in missing
     ]
-    value: dict[str, Any] = {"backend": backend, "platform": platform, "passes": passes}
-    if reason:
-        value.update(state=f"unavailable({reason})", exit_code=EXIT_UNAVAILABLE)
-    elif missing or any(not row.loaded for row in rows):
+    value["passes"] = passes
+    if missing or any(not row.loaded for row in rows):
         value.update(state="incomplete", exit_code=EXIT_FAILED)
     else:
         value.update(state="scheduled", exit_code=0)
@@ -122,7 +152,10 @@ def status(config: Config) -> dict[str, Any]:
     target = _target(config, None)
     rows = native.status(target)
     unreachable = next((row.detail for row in rows if row.state == "unavailable"), "")
-    return _status_value(config, "native", target, rows, unreachable)
+    value = _status_value(config, "native", target, rows, unreachable)
+    if target == "linux" and native.linux_lingering() is False:
+        value["warnings"].append(LINGER_WARNING)
+    return value
 
 
 def kick(config: Config, pass_name: str) -> dict[str, Any]:
