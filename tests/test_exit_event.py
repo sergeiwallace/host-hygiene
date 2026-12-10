@@ -214,7 +214,7 @@ def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(se
 def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_deadline(
     setup, children, capsys
 ):
-    grace, budget = 2 * GRACE, 0.5 * TIME_SCALE
+    grace, budget = 2 * GRACE, 1.0 * TIME_SCALE
     setup.write(ROOT_ONLY_PASS.format(grace=grace))
     text = setup.file.read_text().replace(
         "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
@@ -244,11 +244,13 @@ def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_dea
     assert ended - started < grace + budget + 0.5 * TIME_SCALE
     assert not first_root.exists()
     drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
-    ran_again = len(drained[0]["passes"]) == 2
-    pending = setup.state / "events" / "pending"
-    left_queued = pending.is_dir() and any(pending.iterdir())
-    deferred = trigger.read_deferred(setup.load()) == ["fast"]
-    assert not third_root.exists() or ran_again or left_queued or deferred
+    assert [(p["pass"], p["outcome"]) for p in drained[0]["passes"]] == [
+        ("fast", "completed"),
+        ("fast", "deferred"),
+    ]
+    assert third_root.exists()
+    assert not any((setup.state / "events" / "pending").iterdir())
+    assert trigger.read_deferred(setup.load()) == ["fast"]
     marks = json.loads((setup.state / "owner-dead-since.json").read_text())
     assert any(key.startswith(f"{third.pid}:") for key in marks)
 

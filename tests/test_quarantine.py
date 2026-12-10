@@ -238,7 +238,7 @@ def test_given_a_symlinked_quarantine_entry_then_its_target_is_never_followed(se
 
     assert (outside / "keep.txt").read_text() == "keep"
     report = _purge_report(result)
-    assert report["reclaimed"] + sum(report["refused"].values()) == 1
+    assert (report["reclaimed"], report["refused"]) == (0, {"containment/symlink-out-of-root": 1})
 
 
 def test_given_a_symlinked_quarantine_dir_then_the_purge_does_not_follow_it(setup, monkeypatch):
@@ -304,7 +304,7 @@ def test_given_a_junction_as_a_quarantine_entry_then_nothing_outside_the_root_is
     assert sorted(os.listdir(outside)) == ["keep.txt"]
     assert (outside / "keep.txt").read_text() == "keep"
     report = _purge_report(result)
-    assert report["reclaimed"] + sum(report["refused"].values()) == 1
+    assert (report["reclaimed"], report["refused"]) == (0, {"containment/symlink-out-of-root": 1})
 
 
 @WINDOWS_ONLY
