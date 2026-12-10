@@ -41,6 +41,7 @@ DEAD_SINCE_FILE = "owner-dead-since.json"
 DEAD_SINCE_LOCK = "owner-dead-since.lock"
 DEAD_SINCE_WAIT_SECONDS = 2.0
 DEAD_SINCE_KEEP_SECONDS = 7 * 86400
+OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 
@@ -74,31 +75,45 @@ class DeadSince:
             state.write_json(self.path, {k: v for k, v in merged.items() if v >= keep_after})
 
 
+def exit_owner_classes(config: Config, kind: str | None = None) -> list[ClassConfig]:
+    names = {
+        name
+        for item in config.passes.values()
+        if (kind in item.on if kind is not None else bool(item.on))
+        for name in item.classes
+    }
+    return [
+        config.classes[name]
+        for name in sorted(names)
+        if name in config.classes and config.classes[name].kind in OWNER_KINDS
+    ]
+
+
 def record_exit(
-    config: Config, *, pid: int | None, path: str | None, instant: float
+    config: Config, *, kind: str, pid: int | None, path: str | None, instant: float
 ) -> float | None:
-    if pid is None and path is None:
+    owners = exit_owner_classes(config, kind)
+    if not owners or (pid is None and path is None):
         return None
+    wait = max(klass.grace_seconds for klass in owners)
     named = None if path is None else os.path.normcase(os.path.abspath(path))
+    roots = sorted({root for klass in owners for root in _root_paths(klass, config)})
     dead_since = DeadSince.load(config.package.state_dir)
     ready = None
-    for klass in config.classes.values():
-        if klass.kind != "owner-root":
-            continue
-        for root in _root_paths(klass, config):
-            for entry in _entries(root):
-                if not _is_owner_root(entry):
-                    continue
-                record = owner.read_record(Path(entry.path))
-                if record is None:
-                    continue
-                by_path = named is not None and os.path.normcase(entry.path) == named
-                if not by_path and record.pid != pid:
-                    continue
-                if owner.liveness(record) is not owner.Liveness.DEAD:
-                    continue
-                since = dead_since.mark(record, instant)
-                ready = max(ready or 0.0, since + klass.grace_seconds)
+    for root in roots:
+        for entry in _entries(root):
+            if not _is_owner_root(entry):
+                continue
+            record = owner.read_record(Path(entry.path))
+            if record is None:
+                continue
+            by_path = named is not None and os.path.normcase(entry.path) == named
+            if not by_path and record.pid != pid:
+                continue
+            if owner.liveness(record) is not owner.Liveness.DEAD:
+                continue
+            since = dead_since.mark(record, instant)
+            ready = max(ready or 0.0, since + wait)
     if ready is not None:
         dead_since.save(instant - DEAD_SINCE_KEEP_SECONDS)
     return ready

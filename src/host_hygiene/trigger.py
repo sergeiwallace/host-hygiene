@@ -154,11 +154,13 @@ def _ready(item: dict) -> float | None:
     return float(value)
 
 
-def _wait_for_grace(items: list[dict], deadline: float) -> None:
+def _wait_for_grace(config: Config, items: list[dict]) -> None:
     readies = [r for r in (_ready(item) for item in items) if r is not None]
-    if not readies:
+    owners = classes.exit_owner_classes(config)
+    if not readies or not owners:
         return
-    delay = min(max(readies) - time.time(), deadline - time.monotonic())
+    longest = max(klass.grace_seconds for klass in owners)
+    delay = min(max(readies) - time.time(), longest)
     if delay > 0:
         time.sleep(delay)
 
@@ -243,7 +245,7 @@ def _run_due(
         results.append({"pass": name, "outcome": result.outcome, "trigger": kind})
 
 
-def drain(config: Config, *, deadline: float, now: float | None = None) -> tuple[str, list]:
+def drain(config: Config, *, budget: float, now: float | None = None) -> tuple[str, list]:
     root = events_root(config)
     dirs = _dirs(root)
     results: list[dict[str, Any]] = []
@@ -251,12 +253,11 @@ def drain(config: Config, *, deadline: float, now: float | None = None) -> tuple
         if not held:
             return "worker-busy", results
         for _ in range(MAX_CLAIM_ROUNDS):
-            if time.monotonic() >= deadline:
-                break
             items = _claim(root, dirs)
             if not items:
                 break
-            _wait_for_grace(items, deadline)
+            _wait_for_grace(config, items)
+            deadline = time.monotonic() + budget
             kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
             ran: set[str] = set()
             due = _due(config, kinds, ran, time.time() if now is None else now)
@@ -285,11 +286,10 @@ def on_event(
 ) -> TriggerResult:
     if KIND.fullmatch(kind or "") is None or kind not in config.event_kinds:
         return TriggerResult("unknown-kind", kind, reason="kind")
-    deadline = time.monotonic() + config.package.event_budget_seconds
     origin = source or path or (f"pid:{pid}" if pid is not None else "none")
     instant = time.time() if now is None else now
     try:
-        ready = classes.record_exit(config, pid=pid, path=path, instant=instant)
+        ready = classes.record_exit(config, kind=kind, pid=pid, path=path, instant=instant)
         result = _persist(kind, origin, events_root(config), instant, ready)
     except OSError as error:
         reason = errno.errorcode.get(error.errno or 0, "io-error")
@@ -297,7 +297,8 @@ def on_event(
     if not result.acknowledged:
         return result
     try:
-        state, result.passes = drain(config, deadline=deadline, now=now)
+        budget = config.package.event_budget_seconds
+        state, result.passes = drain(config, budget=budget, now=now)
     except OSError as error:
         result.reason = f"drain-{errno.errorcode.get(error.errno or 0, 'io-error')}"
         return result

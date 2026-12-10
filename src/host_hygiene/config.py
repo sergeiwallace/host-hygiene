@@ -38,6 +38,7 @@ BUILTIN_EVENTS = (
 MIN_AGE_FLOOR_SECONDS = 600
 DEFAULT_QUARANTINE_GRACE_SECONDS = 86400.0
 DEFAULT_EVENT_BUDGET_SECONDS = 120.0
+TERM_MARGIN_SECONDS = 30.0
 DEFAULT_MIN_AGE_SECONDS = 21600
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -653,12 +654,17 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         if item.name in passes:
             check.add(f"[[pass]]: duplicate name {item.name!r}")
         passes[item.name] = item
-    graces = [k.grace_seconds for k in classes.values() if k.kind == "owner-root"]
-    if graces and package.event_budget_seconds <= max(graces):
+    evented = {name for item in passes.values() if item.on for name in item.classes}
+    terms = [
+        classes[name].term_seconds
+        for name in evented
+        if name in classes and classes[name].kind == "owner-process"
+    ]
+    if terms and package.event_budget_seconds < max(terms) + TERM_MARGIN_SECONDS:
+        floor = max(terms) + TERM_MARGIN_SECONDS
         check.add(
-            f"[package] event_budget_seconds ({package.event_budget_seconds:g}) must be greater "
-            f"than the largest owner-root grace_seconds ({max(graces):g}), so an exit event "
-            "can wait out the grace"
+            f"[package] event_budget_seconds ({package.event_budget_seconds:g}) must be at least "
+            f"the largest owner-process term_seconds plus {TERM_MARGIN_SECONDS:g} ({floor:g})"
         )
     if check.problems:
         raise ConfigError(check.problems)
