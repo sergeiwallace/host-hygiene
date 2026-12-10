@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import pytest
 from conftest import cli_json, toml_path
 
-from host_hygiene import measure, owner
+from host_hygiene import history, measure, owner
 
 PERCENT = {"below": 50.0, "act": 92.0, "critical": 97.0}
 
@@ -241,3 +242,28 @@ def test_given_a_held_pass_whose_act_is_now_unreadable_when_it_runs_then_no_pres
     assert value["pressure"] is False
     assert relief.exists()
     assert len(_history(setup, "relief")) == 1
+
+
+def test_given_a_held_pass_with_a_filling_volume_when_it_runs_then_the_pressure_pass_reaps(
+    setup, children, monkeypatch, capsys
+):
+    own, relief = _scenario(setup, children, monkeypatch, pre_run_exit=75, level="below")
+    path = str(setup.load().volumes[0].path)
+    earlier = {"path": path, "status": "ok", "bytes_used": 400, "bytes_avail": 600}
+    history.record_run(
+        "pass-fast",
+        {"pass": "fast", "outcome": "completed", "ended": time.time() - 600, "volumes": [earlier]},
+        root=setup.state / "history",
+    )
+
+    code, value = _run(capsys, setup)
+
+    assert code == 0
+    assert value["outcome"] == "held"
+    [volume] = value["volumes"]
+    assert volume["tier"] == "below_warn"
+    assert volume["time_to_full_seconds"] < 120 * 60
+    assert value["pressure"] is True
+    assert own.exists()
+    assert not relief.exists()
+    assert [r["trigger"] for r in _history(setup, "relief")] == ["pressure"]
