@@ -179,16 +179,28 @@ A pass started by pressure skips `pre_run`, so it is never held.
 
 A pass that an event drain runs because its `on` lists the event, or that `run_deferred`
 resumes, has one deadline: the earlier of the drain's remaining `event_budget_seconds` and the
-pass's own `time_budget_seconds`. Every subprocess such a pass starts (a `command` or
-`tool-command` class, `pre_run`, `delete_veto` and `signal_broker`) gets the smaller of its own
-timeout and the time left before that deadline, and is not started when no time is left, so an
-event drain stays within its budget. A class command that is not started, or is killed by that deadline
-before its own timeout, is recorded `deferred` with its cursor saved, and the pass record
-carries `event_deadline: true`. Unless another class in it failed, `status` counts such a
-record as neither a success nor a failure: it does not set the last success, and it neither
-breaks nor extends a run of failing records. A command that reaches its own configured timeout is `failing` on every path. A
-`delete_veto` that is not started or does not answer keeps its whole batch, and a `pre_run`
-that is not started or does not finish fails the pass before any class runs.
+pass's own `time_budget_seconds`. The subprocesses such a pass starts are capped: a `command`
+or `tool-command` class, `pre_run`, `delete_veto` and `signal_broker` each get the smaller of
+their own timeout and the time left before that deadline, and are not started when no time is
+left. Path-class work (proofs, moves and removals) is not capped: a path class checks the
+deadline between candidates and stops there. The grace wait for an exiting owner is not capped
+either; it is added to the budget.
+
+Whenever that deadline, and not a command's own timeout, stops or prevents work, the pass
+record carries `event_deadline: true`:
+
+- A class command or signal broker call that is not started, or is killed by the deadline
+  before its own timeout, leaves its class `deferred` with its cursor saved; nothing that call
+  would have signalled is signalled.
+- A class of any kind not reached because the deadline passed is `deferred`.
+- A `pre_run` that is not started, or is killed by the deadline before its own timeout, runs
+  no class and deletes nothing; the pass is `partial-deferred` and its cursor is unchanged.
+
+Unless something in it failed, `status` counts such a record as neither a success nor a
+failure: it does not set the last success, and it neither breaks nor extends a run of failing
+records. A command or `pre_run` that reaches its own configured timeout is `failing` on every
+path. A `delete_veto` that is not started or does not answer keeps its whole batch, and a
+`pre_run` that fails for any other reason fails the pass before any class runs.
 
 A scheduled `run --pass`, and a pass the hook backend runs because it is overdue (`hook-due`),
 give each command its own configured timeout. `event install` runs only the passes whose `on`
