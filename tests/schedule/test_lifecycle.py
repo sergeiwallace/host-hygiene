@@ -168,7 +168,7 @@ def test_given_installed_table_when_installed_again_then_unchanged_and_nothing_w
 
 
 @pytest.mark.parametrize("platform", ["linux", "macos", "windows"])
-def test_given_installed_table_and_scheduler_down_when_installed_again_then_unavailable(
+def test_given_matching_units_and_scheduler_down_when_installed_then_unchanged_unverified(
     platform, home, runner, pass_table
 ):
     install(pass_table, platform)
@@ -177,9 +177,24 @@ def test_given_installed_table_and_scheduler_down_when_installed_again_then_unav
 
     result = install(pass_table, platform)
 
-    assert result.state == "unavailable"
+    assert result.state == "unchanged-unverified"
     assert "no user scheduler" in result.reason
     assert {path: path.stat().st_mtime_ns for path in home.rglob("*") if path.is_file()} == snapshot
+
+
+@pytest.mark.parametrize("platform", ["linux", "macos", "windows"])
+def test_given_differing_units_and_scheduler_down_when_installed_then_failed_and_untouched(
+    platform, home, runner, pass_table
+):
+    install(pass_table, platform)
+    snapshot = {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+    runner.respond(_probe_for(platform), CommandResult(1, "", "no user scheduler"))
+
+    result = install(pass_table[:1], platform)
+
+    assert result.state == "failed"
+    assert "differ from the pass table" in result.reason
+    assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == snapshot
 
 
 def test_given_one_pass_changed_when_installed_again_then_only_that_pass_is_rewritten(

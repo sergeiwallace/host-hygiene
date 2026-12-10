@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from host_hygiene.schedule import native
 from host_hygiene.schedule.native import CommandResult, PassSpec, set_runner
 
 PYTHON = "/opt/example/bin/python3"
@@ -136,3 +137,10 @@ def no_crontab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
+
+
+@pytest.fixture(autouse=True)
+def linger_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "linger"
+    monkeypatch.setattr(native, "LINGER_DIR", directory)
+    return directory

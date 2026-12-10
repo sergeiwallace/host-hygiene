@@ -244,24 +244,138 @@ def test_given_crontab_write_fails_and_no_hook_fallback_then_install_exits_3_unr
     assert not (setup.state / "scheduler.json").exists()
 
 
-@POSIX_ONLY
-def test_given_native_units_and_bus_down_when_falling_back_then_cron_refuses_to_take_over(
-    setup, capsys, home, runner, fake_crontab
+def test_given_matching_units_and_bus_down_when_installed_then_native_is_kept_unverified(
+    setup, capsys, home, runner, isolated_crontab
 ):
     setup.write(OWNER_ROOT_PASS)
     _schedule(setup, capsys, "install")
     units = _files(home)
     runner.respond(_probe(), BUS_DOWN)
 
-    code, out, err = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+    code, out, _ = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+    status_code, status = cli_json(capsys, "schedule", "status", "--config", str(setup.file))
 
-    assert units
+    value = json.loads(out)
     assert code == 0
-    assert out.startswith("state=fallback-hook")
-    assert "still on disk" in err and "no user scheduler on this host" in err
+    assert value["state"] == "unchanged-unverified"
+    assert "no user scheduler on this host" in value["reason"]
+    assert _record(setup)["backend"] == "native"
     assert _files(home) == units
-    assert fake_crontab.content() == b""
-    assert "-" not in fake_crontab.calls()
+    if isolated_crontab is not None:
+        assert "-" not in isolated_crontab.calls()
+    assert status_code == 1
+    assert [(row["name"], row["state"]) for row in status["passes"]] == [("fast", "unknown")]
+
+
+def test_given_differing_units_and_bus_down_when_installed_then_refused_without_fallback(
+    setup, capsys, home, runner, isolated_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    units = {path: path.read_bytes() for path in _files(home)}
+    before = _record(setup)
+    setup.write(OWNER_ROOT_PASS.replace("every_seconds = 300", "every_seconds = 600"))
+    runner.respond(_probe(), BUS_DOWN)
+
+    code, out, _ = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+
+    value = json.loads(out)
+    assert code == 1
+    assert value["state"] == "failed"
+    assert "differ from the pass table" in value["reason"]
+    assert "no user scheduler on this host" in value["reason"]
+    assert {path: path.read_bytes() for path in _files(home)} == units
+    assert _record(setup) == before
+    if isolated_crontab is not None:
+        assert "-" not in isolated_crontab.calls()
+
+
+def test_given_units_on_disk_when_the_hook_fallback_is_tried_then_it_refuses(
+    setup, capsys, home, runner, isolated_crontab, monkeypatch
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    before = _record(setup)
+    monkeypatch.setattr(
+        api, "install", lambda *_a, **_k: {"state": "unavailable(test)", "exit_code": 3}
+    )
+
+    code, out, err = _schedule(setup, capsys, "install", "--fallback", "hook")
+
+    assert code == 3
+    assert out.startswith("unavailable(")
+    assert "fallback hook refused" in err and "still on disk" in err
+    assert _record(setup) == before
+
+
+def test_given_hook_fallback_when_native_answers_again_then_install_moves_back_to_native(
+    setup, capsys, home, runner, no_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    runner.respond(_probe(), BUS_DOWN)
+    _, out, _ = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+    assert out.startswith("state=fallback-hook")
+    runner.responses.clear()
+
+    code, out, _ = _schedule(setup, capsys, "install", "--fallback", "cron,hook")
+    _, health = cli_json(capsys, "status", "--json", "--config", str(setup.file))
+
+    assert code == 0
+    assert json.loads(out)["state"] == "installed"
+    assert _record(setup)["backend"] == "native"
+    assert health["backend"] == "native"
+    assert health["state"] != "degraded-no-schedule"
+    assert _files(home)
+
+
+@POSIX_ONLY
+def test_given_every_mechanism_present_when_removed_then_all_go_and_foreign_lines_stay(
+    setup, capsys, home, runner, fake_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    own_line = cron.render_lines(api.pass_specs(setup.load()))[0].encode()
+    fake_crontab.store.write_bytes(b"0 1 * * * /usr/bin/true\n" + own_line)
+    (setup.state / "scheduler.json").write_text(json.dumps({"backend": "hook"}))
+
+    code, out, _ = _schedule(setup, capsys, "remove")
+
+    value = json.loads(out)
+    assert code == 0
+    assert value["state"] == "removed"
+    assert "crontab:fast" in value["removed"]
+    assert value["record_removed"] is True
+    assert _files(home) == []
+    assert fake_crontab.content() == b"0 1 * * * /usr/bin/true\n"
+    assert not (setup.state / "scheduler.json").exists()
+
+
+def test_given_units_and_bus_down_when_removed_then_exit_1_and_everything_is_kept(
+    setup, capsys, home, runner, isolated_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+    _schedule(setup, capsys, "install")
+    units = _files(home)
+    runner.respond(_probe(), BUS_DOWN)
+
+    code, out, err = _schedule(setup, capsys, "remove")
+
+    assert code == 1
+    assert json.loads(out)["state"] == "failed"
+    assert "native units remain" in err and "no user scheduler on this host" in err
+    assert _files(home) == units
+    assert _record(setup)["backend"] == "native"
+
+
+def test_given_nothing_installed_when_removed_then_unchanged_and_exit_0(
+    setup, capsys, home, runner, isolated_crontab
+):
+    setup.write(OWNER_ROOT_PASS)
+
+    code, out, _ = _schedule(setup, capsys, "remove")
+
+    assert code == 0
+    assert json.loads(out)["state"] == "unchanged"
 
 
 @POSIX_ONLY
@@ -324,10 +438,9 @@ platform = "linux"
 
 @pytest.mark.parametrize(("linger", "warned"), [("no", True), ("yes", False)])
 def test_given_linux_linger_state_when_status_then_logout_warning_only_without_linger(
-    setup, capsys, home, runner, monkeypatch, tmp_path, linger, warned
+    setup, capsys, home, runner, linger, warned
 ):
     setup.write(OWNER_ROOT_PASS + LINUX_PROFILE)
-    monkeypatch.setattr(native, "LINGER_DIR", tmp_path / "no-linger-dir")
     runner.respond(
         ("loginctl", "show-user", getpass.getuser(), "--property=Linger"),
         CommandResult(0, f"Linger={linger}\n"),
@@ -348,12 +461,11 @@ def test_given_linux_linger_state_when_status_then_logout_warning_only_without_l
 
 
 def test_given_loginctl_unavailable_when_status_then_the_linger_directory_decides(
-    setup, capsys, home, runner, monkeypatch, tmp_path
+    setup, capsys, home, runner, linger_dir
 ):
     setup.write(OWNER_ROOT_PASS + LINUX_PROFILE)
-    linger_dir = tmp_path / "linger"
     linger_dir.mkdir()
-    monkeypatch.setattr(native, "LINGER_DIR", linger_dir)
+    assert native.LINGER_DIR == linger_dir
     runner.respond(
         ("loginctl", "show-user", getpass.getuser(), "--property=Linger"),
         CommandResult(127, "", "loginctl: command not found"),
