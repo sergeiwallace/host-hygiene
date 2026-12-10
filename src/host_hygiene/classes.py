@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 from collections import Counter
@@ -31,13 +32,13 @@ from host_hygiene.proof import (
     Visibility,
     flock_state,
     refused,
-    tree_files,
+    tree_entries,
     unreadable_cause,
 )
 
 RESERVED_PREFIX = ".host-hygiene"
 DEAD_SINCE_FILE = "owner-dead-since.json"
-AGE_FILE_LIMIT = 10000
+AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 
 
@@ -202,6 +203,8 @@ class QuarantinePurge:
         for root in self.roots:
             directory = root / QUARANTINE_DIR
             try:
+                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                    continue
                 entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
             except OSError:
                 continue
@@ -302,12 +305,12 @@ def _newest_mtime(path: Path) -> float | None:
     except OSError:
         return None
     if os.path.isdir(path) and not os.path.islink(path):
-        files = tree_files(path, AGE_FILE_LIMIT)
-        if files is None:
+        entries = tree_entries(path, AGE_ENTRY_LIMIT)
+        if entries is None:
             return None
-        for file in files:
+        for entry in entries:
             try:
-                newest = max(newest, os.lstat(file).st_mtime)
+                newest = max(newest, os.lstat(entry).st_mtime)
             except FileNotFoundError:
                 continue
             except OSError:
