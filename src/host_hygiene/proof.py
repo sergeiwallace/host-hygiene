@@ -653,8 +653,20 @@ def tree_entries(path: Path, limit: int) -> list[Path] | None:
     return found
 
 
+def _flock_files(path: Path) -> list[Path] | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if real_dir(info):
+        return tree_files(path, FLOCK_FILE_LIMIT)
+    if stat.S_ISREG(info.st_mode) and not is_reparse(info):
+        return [Path(path)]
+    return None
+
+
 def flock_state(path: Path) -> FlockState:
-    files = tree_files(path, FLOCK_FILE_LIMIT)
+    files = _flock_files(path)
     if files is None:
         return "unknown"
     if sys.platform == "win32":
