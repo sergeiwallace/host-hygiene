@@ -1,0 +1,9 @@
+[Unit]
+Description=host-hygiene pass fast
+
+[Service]
+Type=oneshot
+ExecStart="/opt/example/bin/python3" "-m" "host_hygiene" "run" "--pass" "fast" "--config" "/srv/example config/host-hygiene.toml"
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=300s

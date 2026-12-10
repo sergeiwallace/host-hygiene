@@ -1,0 +1,12 @@
+[Unit]
+Description=host-hygiene pass fast schedule
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=300s
+Persistent=true
+RandomizedDelaySec=30s
+Unit=host-hygiene-fast.service
+
+[Install]
+WantedBy=timers.target

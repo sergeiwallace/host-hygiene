@@ -1,0 +1,12 @@
+[Unit]
+Description=host-hygiene pass daily schedule
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=86400s
+Persistent=true
+RandomizedDelaySec=30s
+Unit=host-hygiene-daily.service
+
+[Install]
+WantedBy=timers.target
