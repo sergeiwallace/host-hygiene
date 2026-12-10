@@ -186,8 +186,11 @@ pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 Residency reads every same-user process's cwd and open files. A process that exits mid-read is
 gone and is skipped. A process that denies the read might hold a file in the root, so the
 answer is unknown and the root is kept with `residency/unreadable-same-user-process`. A process
-whose owner cannot be read (on Windows, `username()` denied) is neither assumed to be yours nor
-someone else's: it keeps the root with `residency/unreadable-process-owner-unknown`.
+whose owner cannot be read is neither assumed to be yours nor someone else's: it goes through
+the same allow check, and with no matching entry it keeps the root with
+`residency/unreadable-process-owner-unknown`. This applies on every OS (on POSIX when the
+process's uids are denied, on Windows when `username()` is denied), so it errs toward keeping
+roots.
 
 The `run` result, `status --json` and the `status` text name the cause: each unreadable
 process's pid, name and executable (or `unreadable`), up to 20 with a count of the rest, and a
@@ -223,7 +226,8 @@ has its own rule:
 - macOS: both forms. `exe` also needs the SIP `restricted` flag on the file.
 - Windows: only `exe`. The file must be owned by SYSTEM, Administrators or TrustedInstaller,
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
-  the entry. `name`/`root_parent` fails `config check`.
+  the entry. `name`/`root_parent` fails `config check`. The template has no Windows example:
+  `svchost.exe`, for one, hosts per-user services and must not be listed.
 
 The template's macOS examples are exact paths measured on one Mac; agents under
 `/System/Library/` are left out because their paths vary. A host adds what its own `status`
