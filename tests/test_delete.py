@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import stat
 import sys
@@ -379,36 +380,115 @@ def _directory_link(link: Path, target: Path) -> None:
     os.symlink(target, link, target_is_directory=True)
 
 
-def test_given_the_holder_swapped_for_a_link_during_the_path_tree_rename_then_nothing_is_deleted(
+def _outside(tmp_path: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    return outside
+
+
+def test_given_the_holder_swapped_for_a_link_before_the_rename_then_nothing_leaves_the_root(
     tmp_path, monkeypatch
 ):
     root = tmp_path / "root"
     root.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep.txt").write_text("keep")
+    outside = _outside(tmp_path)
     victim = _tree(root)
     candidate = _bound(victim, root)
     monkeypatch.setattr(delete, "_dir_fd_supported", lambda: False)
-    rename = delete._PathTree.rename
+    rename_into = delete._rename_into
+    swapped = []
 
-    def swap_holder_then_rename(self, src, src_name, dst, dst_name):
-        if src_name == victim.name:
-            os.rmdir(dst)
-            _directory_link(Path(dst), outside)
-        rename(self, src, src_name, dst, dst_name)
+    def swap_holder_then_rename(src_path, expected, pin, name):
+        if Path(src_path) == victim:
+            holder = Path(delete._PathTree().pin_path(pin) or "")
+            try:
+                os.rmdir(holder)
+                _directory_link(holder, outside)
+                swapped.append(holder)
+            except OSError:
+                pass
+        rename_into(src_path, expected, pin, name)
 
-    monkeypatch.setattr(delete._PathTree, "rename", swap_holder_then_rename)
+    monkeypatch.setattr(delete, "_rename_into", swap_holder_then_rename)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
+    assert (outside / "keep.txt").read_text() == "keep"
+    if outcome.action == "kept":
+        assert outcome.proof.reason == delete.HOLDER_UNVERIFIED
+        assert (victim / "a.txt").read_text() == "a"
+        assert (victim / "sub" / "b.txt").read_text() == "b"
+    else:
+        assert outcome.action == "removed"
+        assert not swapped
+    assert sys.platform == "win32" or swapped
+
+
+def test_given_the_holder_moved_after_the_rename_then_the_kept_outcome_records_where_it_went(
+    tmp_path, monkeypatch
+):
+    if sys.platform == "win32":
+        pytest.skip("Windows: the pinned holder cannot be renamed while the move holds it")
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = _outside(tmp_path)
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    monkeypatch.setattr(delete, "_dir_fd_supported", lambda: False)
+    rename_into = delete._rename_into
+    elsewhere = root / delete.QUARANTINE_DIR / "q-elsewhere"
+
+    def rename_then_move_holder(src_path, expected, pin, name):
+        rename_into(src_path, expected, pin, name)
+        if Path(src_path) == victim:
+            holder = Path(delete._PathTree().pin_path(pin))
+            holder.rename(elsewhere)
+            _directory_link(holder, outside)
+
+    monkeypatch.setattr(delete, "_rename_into", rename_then_move_holder)
 
     outcome = delete.reclaim(candidate, _proved, apply=True)
 
     assert outcome.action == "kept"
+    assert outcome.target == str(victim)
     assert outcome.proof.reason == "changed-after-proof"
-    assert (outside / "keep.txt").read_text() == "keep"
-    moved = [entry for entry in outside.iterdir() if entry.name != "keep.txt"]
-    assert len(moved) == 1
-    assert (moved[0] / "a.txt").read_text() == "a"
-    assert (moved[0] / "sub" / "b.txt").read_text() == "b"
+    moved = Path(outcome.moved_to)
+    assert moved.parent == elsewhere
+    assert (moved / "a.txt").read_text() == "a"
+    assert (moved / "sub" / "b.txt").read_text() == "b"
+    assert outcome.as_json()["moved_to"] == outcome.moved_to
+    assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
+
+
+class _FakeKernel32:
+    def __init__(self, result: int) -> None:
+        self.result = result
+        self.calls = []
+
+    def SetFileInformationByHandle(self, handle, info_class, info, size):
+        self.calls.append((handle, info_class, info._obj, size))
+        return self.result
+
+
+def test_given_a_holder_handle_when_renamed_by_handle_then_the_call_is_relative_to_that_handle():
+    kernel32 = _FakeKernel32(1)
+
+    delete._rename_by_handle(kernel32, 11, 22, "0123abcd")
+
+    [(handle, info_class, info, size)] = kernel32.calls
+    assert (handle, info_class) == (11, delete._FILE_RENAME_INFO)
+    assert (info.Flags, info.RootDirectory, info.FileName) == (0, 22, "0123abcd")
+    assert info.FileNameLength == 8 * ctypes.sizeof(ctypes.c_wchar)
+    assert size == ctypes.sizeof(info)
+
+
+def test_given_the_rename_by_handle_fails_when_called_then_the_holder_is_unverified():
+    kernel32 = _FakeKernel32(0)
+
+    with pytest.raises(delete._HolderUnverified):
+        delete._rename_by_handle(kernel32, 11, 22, "0123abcd")
 
 
 def test_given_a_read_only_file_in_a_proved_tree_when_reclaimed_then_it_is_removed(tmp_path):

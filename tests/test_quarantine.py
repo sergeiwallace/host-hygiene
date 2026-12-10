@@ -347,4 +347,4 @@ def test_given_the_quarantine_holder_swapped_for_a_junction_then_nothing_leaves_
 
     assert sorted(os.listdir(outside)) == ["keep.txt"]
     assert (root / "data.txt").read_text() == "data"
-    assert result.classes[0]["refused"] == {"identity/changed-after-proof": 1}
+    assert result.classes[0]["refused"] == {"quarantine/holder-unverified": 1}

@@ -171,6 +171,7 @@ class Outcome:
     action: Literal["removed", "planned", "kept", "terminated", "killed", "error"]
     inodes: int = 0
     bytes_freed: int = 0
+    moved_to: str | None = None
 
     @property
     def reclaimed(self) -> bool:
@@ -183,6 +184,7 @@ class Outcome:
             **self.proof.as_json(),
             "inodes": self.inodes,
             "bytes_freed": self.bytes_freed,
+            **({"moved_to": self.moved_to} if self.moved_to is not None else {}),
         }
 
 
