@@ -105,10 +105,19 @@ def _samples(config: Config, path: str, now: float) -> list[tuple[float, int, in
     return found
 
 
-def _measure(config: Config, now: float) -> tuple[dict[str, measure.Reading], list[dict], bool]:
+@dataclass
+class Measured:
+    readings: dict[str, measure.Reading]
+    rows: list[dict]
+    pressured: bool
+    measured_pressure: bool
+
+
+def _measure(config: Config, now: float) -> Measured:
     readings = {}
     rows = []
     pressured = False
+    measured_pressure = False
     previous = _load_pressure_state(config)
     state = {}
     for volume in config.volumes:
@@ -127,6 +136,7 @@ def _measure(config: Config, now: float) -> tuple[dict[str, measure.Reading], li
         ttf = policy.time_to_full_seconds(samples)
         filling = ttf is not None and ttf < config.pressure.time_to_full_minutes * 60
         pressured = pressured or tier.acting or filling
+        measured_pressure = measured_pressure or tier.measured_over_act or filling
         rows.append(
             {
                 "name": volume.name,
@@ -136,7 +146,7 @@ def _measure(config: Config, now: float) -> tuple[dict[str, measure.Reading], li
             }
         )
     _save_pressure_state(config, state)
-    return readings, rows, pressured
+    return Measured(readings, rows, pressured, measured_pressure)
 
 
 @dataclass
@@ -359,6 +369,37 @@ def _residency_unknown(result: PassResult) -> bool:
     )
 
 
+def _locked_pass(
+    config: Config,
+    pass_name: str,
+    result: PassResult,
+    visibility: Visibility | None,
+    deadline: float,
+) -> PassResult:
+    outcome, reason = _pre_run(config, result.trigger)
+    if outcome == "failing":
+        result.outcome, result.reason = outcome, reason
+        return record(config, result)
+    now = time.time()
+    measured = _measure(config, now)
+    result.volumes = measured.rows
+    if outcome == "held":
+        result.outcome, result.reason = outcome, reason
+        result.pressure = measured.measured_pressure
+        return record(config, result)
+    result.pressure = measured.pressured
+    seen = visibility if visibility is not None else _proof.scan_visibility()
+    result.visibility = seen.as_json()
+    dead_since = DeadSince.load(config.package.state_dir)
+    ctx = RunContext(config, now, seen, result.dry_run, dead_since, measured.readings, deadline)
+    _classes(config, pass_name, ctx, result)
+    _purge_quarantine(config, pass_name, ctx, result)
+    if ctx.unreadable and _residency_unknown(result):
+        result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
+    dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
+    return record(config, result)
+
+
 def run_pass(
     config: Config,
     pass_name: str,
@@ -379,23 +420,8 @@ def run_pass(
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
-        outcome, reason = _pre_run(config, trigger)
-        if outcome:
-            result.outcome, result.reason = outcome, reason
-            return record(config, result)
-        now = time.time()
-        readings, result.volumes, result.pressure = _measure(config, now)
-        seen = visibility if visibility is not None else _proof.scan_visibility()
-        result.visibility = seen.as_json()
-        dead_since = DeadSince.load(config.package.state_dir)
-        ctx = RunContext(config, now, seen, dry_run, dead_since, readings, deadline)
-        _classes(config, pass_name, ctx, result)
-        _purge_quarantine(config, pass_name, ctx, result)
-        if ctx.unreadable and _residency_unknown(result):
-            result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
-        dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
-        record(config, result)
-    if follow_pressure and result.pressure and trigger != "pressure":
+        _locked_pass(config, pass_name, result, visibility, deadline)
+    if follow_pressure and not dry_run and result.pressure and trigger != "pressure":
         from host_hygiene import trigger as events
 
         events.on_event("pressure", config=config, source=f"pass:{pass_name}")
