@@ -919,14 +919,23 @@ def _restore(tree, holder, qname: str, parent, candidate: Candidate, name: str) 
 
 
 def veto(
-    paths: Sequence[str], argv: Sequence[str], *, timeout: float = VETO_TIMEOUT_SECONDS
+    paths: Sequence[str],
+    argv: Sequence[str],
+    *,
+    timeout: float = VETO_TIMEOUT_SECONDS,
+    deadline: float | None = None,
 ) -> set[str]:
     kept: set[str] = set()
     if not argv:
         return kept
     for start in range(0, len(paths), VETO_BATCH):
         batch = list(paths[start : start + VETO_BATCH])
-        result = process.run_command(argv, timeout=timeout, stdin_text="\n".join(batch) + "\n")
+        budget = process.bounded_timeout(timeout, deadline)
+        if budget is None:
+            kept.update(batch)
+            continue
+        stdin_text = "\n".join(batch) + "\n"
+        result = process.run_command(argv, timeout=budget[0], stdin_text=stdin_text)
         if result.returncode != 0:
             kept.update(batch)
             continue

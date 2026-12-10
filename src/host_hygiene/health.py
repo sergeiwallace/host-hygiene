@@ -25,8 +25,18 @@ def _records(config: Config, name: str) -> list[dict]:
     return history.recent(f"pass-{name}", root=_history_root(config)).records
 
 
+def _counted(records: list[dict]) -> list[dict]:
+    return [
+        r
+        for r in records
+        if r.get("outcome") == "failing"
+        or (r.get("outcome") in SUCCESS and r.get("event_deadline") is not True)
+    ]
+
+
 def last_success(config: Config, name: str) -> float | None:
-    times = [float(r["ended"]) for r in _records(config, name) if r.get("outcome") in SUCCESS]
+    records = _counted(_records(config, name))
+    times = [float(r["ended"]) for r in records if r.get("outcome") in SUCCESS]
     return max(times, default=None)
 
 
@@ -97,7 +107,7 @@ class StatusReport:
 
 
 def _verdict(records: list[dict], interval: float, now: float) -> PassStatus:
-    ran = [r for r in records if r.get("outcome") in SUCCESS or r.get("outcome") == "failing"]
+    ran = _counted(records)
     successes = [float(r["ended"]) for r in ran if r.get("outcome") in SUCCESS]
     success = max(successes, default=None)
     last = records[-1] if records else None

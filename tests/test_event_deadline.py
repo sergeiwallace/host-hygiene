@@ -1,0 +1,382 @@
+"""Every subprocess an event-bound pass starts is bounded by the pass deadline."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+import psutil
+from conftest import TIME_SCALE, cli_json, dead_owner_root
+
+from host_hygiene import delete, health, history, run, trigger
+from host_hygiene.run import cursor_path, run_pass
+
+BUDGET = 1.0 * TIME_SCALE
+MARGIN = 1.0 * TIME_SCALE
+
+
+def _exe() -> str:
+    return sys.executable.replace(os.sep, "/")
+
+
+def _sleeper(setup, name: str) -> str:
+    log = (setup.tmp_path / f"{name}.log").as_posix()
+    seconds = (setup.tmp_path / f"{name}.seconds").as_posix()
+    return setup.script(
+        f"{name}.py",
+        f"""
+        import json, os, time
+        open("{log}", "a").write(f"started {{os.getpid()}}\\n")
+        time.sleep(float(open("{seconds}").read()))
+        open("{log}", "a").write("finished\\n")
+        print(json.dumps({{"reclaimed": 0, "bytes_freed": 0, "refused": 0, "errors": []}}))
+        """,
+    )
+
+
+def _sleep_for(setup, name: str, seconds: float) -> None:
+    (setup.tmp_path / f"{name}.seconds").write_text(str(seconds))
+
+
+def _log(setup, name: str) -> list[str]:
+    path = setup.tmp_path / f"{name}.log"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _budget(setup, seconds: float) -> None:
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {seconds}"
+    )
+    setup.file.write_text(text)
+
+
+def _records(setup, name: str) -> list[dict]:
+    return history.recent(f"pass-{name}", root=setup.state / "history").records
+
+
+def _class(record: dict, name: str) -> dict:
+    return next(row for row in record["classes"] if row["class"] == name)
+
+
+def _install_config(setup) -> None:
+    quick = _sleeper(setup, "quick")
+    slow = _sleeper(setup, "slow")
+    _sleep_for(setup, "quick", 0)
+    setup.write(
+        f"""
+        [[class]]
+        name = "quick"
+        kind = "command"
+        run = ["{_exe()}", "{quick}"]
+
+        [[class]]
+        name = "slow"
+        kind = "command"
+        run = ["{_exe()}", "{slow}"]
+        timeout_seconds = 1800
+
+        [[pass]]
+        name = "daily"
+        classes = ["quick", "slow"]
+        every_seconds = 86400
+        on = ["install"]
+        """
+    )
+    _budget(setup, BUDGET)
+
+
+def test_given_an_install_pass_with_a_long_command_when_the_event_runs_then_it_stays_in_budget(
+    setup, capsys
+):
+    _install_config(setup)
+    _sleep_for(setup, "slow", 20 * TIME_SCALE)
+
+    started = time.monotonic()
+    code, value = cli_json(capsys, "event", "install", "--config", str(setup.file))
+    elapsed = time.monotonic() - started
+
+    assert code == 0
+    assert elapsed < BUDGET + MARGIN
+    assert value["passes"] == [
+        {"pass": "daily", "outcome": "partial-deferred", "trigger": "install"}
+    ]
+    [cut] = _records(setup, "daily")
+    assert cut["event_deadline"] is True
+    assert _class(cut, "slow")["status"] == "deferred"
+    started_line, *rest = _log(setup, "slow")
+    assert rest == []
+    assert not psutil.pid_exists(int(started_line.split()[1]))
+    cursor = json.loads(cursor_path(setup.load(), "daily").read_text())
+    assert cursor["class_index"] == 1
+
+    _sleep_for(setup, "slow", BUDGET + 1.0 * TIME_SCALE)
+    code, value = cli_json(capsys, "run", "--pass", "daily", "--config", str(setup.file))
+
+    assert code == 0
+    assert value["outcome"] == "completed"
+    assert _log(setup, "slow")[-1] == "finished"
+    assert len(_log(setup, "quick")) == 2
+
+
+def _veto_config(setup, children, script: str) -> tuple:
+    from conftest import OWNER_ROOT_PASS
+
+    setup.write(OWNER_ROOT_PASS, package=f'delete_veto = ["{_exe()}", "{script}"]')
+    _budget(setup, BUDGET)
+    root, owner_process = dead_owner_root(setup, children)
+    children.stop(owner_process)
+    return root, setup.load()
+
+
+def test_given_a_veto_that_sleeps_past_the_event_deadline_then_the_whole_batch_is_kept(
+    setup, children
+):
+    script = _sleeper(setup, "veto")
+    _sleep_for(setup, "veto", 20 * TIME_SCALE)
+    root, config = _veto_config(setup, children, script)
+
+    started = time.monotonic()
+    result = trigger.on_event("session-end", config=config, pid=os.getpid())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < BUDGET + MARGIN
+    assert root.exists()
+    assert len(_log(setup, "veto")) == 1
+    assert [p["pass"] for p in result.passes] == ["fast"]
+
+
+def test_given_no_time_left_for_the_veto_then_it_is_not_started_and_the_batch_is_kept(
+    setup, children, monkeypatch
+):
+    script = _sleeper(setup, "veto")
+    _sleep_for(setup, "veto", 0)
+    root, config = _veto_config(setup, children, script)
+    real_veto = delete.veto
+    deadlines = []
+
+    def veto_after_the_deadline(paths, argv, **options):
+        deadlines.append(options.get("deadline"))
+        time.sleep(max(0.0, options["deadline"] - time.monotonic()) + 0.01)
+        return real_veto(paths, argv, **options)
+
+    monkeypatch.setattr(run.delete, "veto", veto_after_the_deadline)
+
+    trigger.on_event("session-end", config=config, pid=os.getpid())
+
+    assert len(deadlines) == 1 and deadlines[0] is not None
+    assert _log(setup, "veto") == []
+    assert root.exists()
+
+
+def _timeout_config(setup) -> None:
+    slow = _sleeper(setup, "slow")
+    _sleep_for(setup, "slow", 20 * TIME_SCALE)
+    setup.write(
+        f"""
+        [[class]]
+        name = "slow"
+        kind = "command"
+        run = ["{_exe()}", "{slow}"]
+        timeout_seconds = {2 * BUDGET}
+
+        [[pass]]
+        name = "fast"
+        classes = ["slow"]
+        every_seconds = 300
+        on = ["session-end"]
+        """
+    )
+    _budget(setup, BUDGET)
+
+
+def _scheduled(setup, capsys) -> dict:
+    _code, value = cli_json(capsys, "run", "--pass", "fast", "--config", str(setup.file))
+    return value
+
+
+def _status(setup, capsys) -> dict:
+    _code, value = cli_json(capsys, "status", "--json", "--config", str(setup.file))
+    return next(p for p in value["passes"] if p["pass"] == "fast")
+
+
+def test_given_a_command_past_its_own_timeout_then_it_fails_and_an_event_cut_defers_it(
+    setup, capsys
+):
+    _timeout_config(setup)
+    config = setup.load()
+
+    scheduled = [_scheduled(setup, capsys) for _ in range(3)]
+    trigger.on_event("session-end", config=config, pid=os.getpid())
+
+    assert [_class(r, "slow")["status"] for r in scheduled] == ["failing"] * 3
+    assert [_class(r, "slow")["reason"] for r in scheduled] == ["timeout"] * 3
+    assert _status(setup, capsys)["verdict"] == "failing"
+    event = _records(setup, "fast")[-1]
+    assert (event["trigger"], event["outcome"]) == ("session-end", "partial-deferred")
+    assert _class(event, "slow")["status"] == "deferred"
+    assert event["event_deadline"] is True
+
+
+def test_given_event_deadline_records_between_failing_runs_then_status_stays_failing(
+    setup, capsys
+):
+    _timeout_config(setup)
+    config = setup.load()
+
+    trigger.on_event("session-end", config=config, pid=os.getpid())
+
+    assert health.last_success(config, "fast") is None
+    assert _status(setup, capsys)["verdict"] == "never"
+
+    for _ in range(2):
+        _scheduled(setup, capsys)
+        trigger.on_event("session-end", config=config, pid=os.getpid())
+    _scheduled(setup, capsys)
+
+    outcomes = [(r["trigger"], r["outcome"]) for r in _records(setup, "fast")]
+    assert outcomes == [
+        ("session-end", "partial-deferred"),
+        ("manual", "failing"),
+        ("session-end", "partial-deferred"),
+        ("manual", "failing"),
+        ("session-end", "partial-deferred"),
+        ("manual", "failing"),
+    ]
+    assert _status(setup, capsys)["verdict"] == "failing"
+    assert health.last_success(config, "fast") is None
+
+
+HOOK_PROFILE = """
+[profile.example-host]
+platform = "windows"
+scheduler = "hook"
+reason = "this host may not register scheduled tasks"
+"""
+
+
+def _hook_config(setup) -> None:
+    slow = _sleeper(setup, "slow")
+    weekly = _sleeper(setup, "weekly")
+    _sleep_for(setup, "slow", 3 * BUDGET)
+    _sleep_for(setup, "weekly", 3 * BUDGET)
+    setup.write(
+        f"""
+        [[class]]
+        name = "slow"
+        kind = "command"
+        run = ["{_exe()}", "{slow}"]
+        timeout_seconds = {10 * BUDGET}
+
+        [[class]]
+        name = "weekly"
+        kind = "command"
+        run = ["{_exe()}", "{weekly}"]
+        timeout_seconds = {10 * BUDGET}
+
+        [[pass]]
+        name = "daily"
+        classes = ["slow"]
+        every_seconds = 86400
+        on = ["install"]
+
+        [[pass]]
+        name = "weekly"
+        classes = ["weekly"]
+        every_seconds = 604800
+        """
+        + HOOK_PROFILE
+    )
+    _budget(setup, BUDGET)
+
+
+def test_given_the_hook_backend_when_an_overdue_pass_runs_hook_due_then_its_command_finishes(
+    setup,
+):
+    _hook_config(setup)
+    config = setup.load(profile="example-host")
+
+    result = trigger.on_event("session-end", config=config, pid=os.getpid())
+
+    assert result.passes[0] == {"pass": "daily", "outcome": "completed", "trigger": "hook-due"}
+    assert _log(setup, "slow")[-1] == "finished"
+    record = _records(setup, "daily")[-1]
+    assert _class(record, "slow")["status"] == "completed"
+    assert record["event_deadline"] is False
+
+
+def test_given_the_hook_backend_when_install_fires_then_no_hook_due_pass_runs_and_it_is_in_budget(
+    setup, capsys
+):
+    _hook_config(setup)
+
+    started = time.monotonic()
+    code, value = cli_json(
+        capsys,
+        "event",
+        "install",
+        "--config",
+        str(setup.file),
+        "--profile",
+        "example-host",
+    )
+    elapsed = time.monotonic() - started
+
+    assert code == 0
+    assert elapsed < BUDGET + MARGIN
+    assert value["passes"] == [
+        {"pass": "daily", "outcome": "partial-deferred", "trigger": "install"}
+    ]
+    assert _log(setup, "weekly") == []
+
+
+def test_given_a_deferred_pass_when_run_deferred_follows_a_scheduled_run_then_it_is_bounded(
+    setup, capsys
+):
+    quick = _sleeper(setup, "quick")
+    slow = _sleeper(setup, "slow")
+    _sleep_for(setup, "quick", 0)
+    _sleep_for(setup, "slow", 20 * TIME_SCALE)
+    setup.write(
+        f"""
+        [[class]]
+        name = "quick"
+        kind = "command"
+        run = ["{_exe()}", "{quick}"]
+
+        [[class]]
+        name = "slow"
+        kind = "command"
+        run = ["{_exe()}", "{slow}"]
+
+        [[pass]]
+        name = "first"
+        classes = ["quick"]
+        every_seconds = 300
+
+        [[pass]]
+        name = "second"
+        classes = ["slow"]
+        every_seconds = 300
+        on = ["session-end"]
+        """
+    )
+    _budget(setup, BUDGET)
+    trigger._defer(setup.load(), "second", "session-end")
+
+    started = time.monotonic()
+    code, value = cli_json(capsys, "run", "--pass", "first", "--config", str(setup.file))
+    elapsed = time.monotonic() - started
+
+    assert code == 0
+    assert elapsed < BUDGET + MARGIN
+    assert value["deferred_ran"] == [
+        {"pass": "second", "outcome": "partial-deferred", "trigger": "deferred"}
+    ]
+    cut = _records(setup, "second")[-1]
+    assert cut["event_deadline"] is True
+    assert (_class(cut, "slow")["status"], _class(cut, "slow")["reason"]) == (
+        "deferred",
+        "event-deadline",
+    )

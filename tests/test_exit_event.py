@@ -368,7 +368,7 @@ def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alon
     outcomes = [p["outcome"] for p in value["passes"]]
     assert len(outcomes) == INSTALL_PASSES
     assert "deferred" in outcomes
-    assert set(outcomes) == {"completed", "deferred"}
+    assert set(outcomes) - {"partial-deferred"} == {"completed", "deferred"}
     assert elapsed < budget + SLOW_SECONDS + 0.5 * TIME_SCALE
 
 
