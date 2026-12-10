@@ -203,6 +203,38 @@ def test_given_a_descendant_swapped_between_its_compare_and_removal_then_the_swa
     assert len(survivors) == 1
 
 
+def test_given_the_isolation_dir_swapped_after_its_contents_are_freed_then_the_bytes_are_counted(
+    tmp_path, monkeypatch
+):
+    if not delete._dir_fd_supported():
+        pytest.skip("no dir_fd support: removal runs through the handle-bound path tree")
+    root = tmp_path / "root"
+    root.mkdir()
+    victim = _tree(root)
+    expected = sum(
+        delete.allocated_bytes(os.lstat(path)) for path in (victim / "a.txt", victim / "sub/b.txt")
+    )
+    candidate = _bound(victim, root)
+    delete_entry = delete._FdTree.delete
+    swapped = []
+
+    def swap_isolation_then_delete(self, parent, name, expected_identity, is_dir):
+        if name.startswith("iso-"):
+            os.rename(name, f"{name}.old", src_dir_fd=parent, dst_dir_fd=parent)
+            os.mkdir(name, dir_fd=parent)
+            swapped.append(name)
+        delete_entry(self, parent, name, expected_identity, is_dir)
+
+    monkeypatch.setattr(delete._FdTree, "delete", swap_isolation_then_delete)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert swapped
+    assert outcome.action == "removed"
+    assert outcome.bytes_freed == expected > 0
+    assert not victim.exists()
+
+
 def test_given_a_tree_over_the_manifest_bound_when_bound_then_the_proof_is_unknown(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

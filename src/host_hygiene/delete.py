@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import sys
@@ -349,7 +350,8 @@ def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int)
             freed = _isolated_remove(tree, parent, name, manifest, device, iso)
         finally:
             tree.close(iso)
-        tree.delete(parent, iso_name, iso_identity, True)
+        with contextlib.suppress(_Changed):
+            tree.delete(parent, iso_name, iso_identity, True)
         return freed
     info, identity = _entry(tree, parent, name, manifest, device)
     freed = 0 if _is_dir(info) else allocated_bytes(info)
