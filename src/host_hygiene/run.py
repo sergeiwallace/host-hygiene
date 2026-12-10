@@ -59,6 +59,7 @@ class PassResult:
     volumes: list[dict[str, Any]] = field(default_factory=list)
     visibility: dict[str, Any] | None = None
     pressure: bool = False
+    residency_unknown: dict[str, Any] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -77,6 +78,7 @@ class PassResult:
             "volumes": self.volumes,
             "visibility": self.visibility,
             "pressure": self.pressure,
+            "residency_unknown": self.residency_unknown,
         }
 
 
@@ -363,6 +365,14 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
         state.write_json(cursor_path(config, pass_name), {})
 
 
+def _residency_unknown(result: PassResult) -> bool:
+    return any(
+        key.startswith("residency/unreadable")
+        for report in result.classes
+        for key in report.get("refused", {})
+    )
+
+
 def run_pass(
     config: Config,
     pass_name: str,
@@ -394,6 +404,8 @@ def run_pass(
         dead_since = DeadSince.load(config.package.state_dir)
         ctx = RunContext(config, now, seen, dry_run, dead_since, readings, deadline)
         _classes(config, pass_name, ctx, result)
+        if ctx.unreadable and _residency_unknown(result):
+            result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
         dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
         record(config, result)
     if follow_pressure and result.pressure and trigger != "pressure":
