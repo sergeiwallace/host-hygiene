@@ -46,7 +46,7 @@ class FakeProcess:
         return types.SimpleNamespace(real=self._uid)
 
     def username(self) -> str:
-        return psutil.Process().username()
+        return "NT AUTHORITY\\SYSTEM" if self._uid == 0 else psutil.Process().username()
 
     def ppid(self) -> int:
         return self._parent

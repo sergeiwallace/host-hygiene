@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import psutil
@@ -35,6 +36,12 @@ CHILD = textwrap.dedent(
 )
 
 
+CHILD_PYTHON = (
+    getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
+)
+START_GAP_SECONDS = 0.03
+
+
 class Children:
     def __init__(self) -> None:
         self.started: list[subprocess.Popen] = []
@@ -49,8 +56,9 @@ class Children:
         if marker is not None:
             for name in ("TMPDIR", "TEMP", "TMP"):
                 env[name] = str(marker)
+        time.sleep(START_GAP_SECONDS)
         child = subprocess.Popen(
-            [sys.executable, "-c", CHILD, *args],
+            [CHILD_PYTHON, "-c", CHILD, *args],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
