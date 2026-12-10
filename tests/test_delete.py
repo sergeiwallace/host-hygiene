@@ -296,6 +296,47 @@ def test_given_a_windows_entry_replaced_before_its_handle_delete_then_the_replac
     assert replaced[0].read_text() == "replacement"
 
 
+def _directory_link(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    os.symlink(target, link, target_is_directory=True)
+
+
+def test_given_the_holder_swapped_for_a_link_during_the_path_tree_rename_then_nothing_is_deleted(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    victim = _tree(root)
+    candidate = _bound(victim, root)
+    monkeypatch.setattr(delete, "_dir_fd_supported", lambda: False)
+    rename = delete._PathTree.rename
+
+    def swap_holder_then_rename(self, src, src_name, dst, dst_name):
+        if src_name == victim.name:
+            os.rmdir(dst)
+            _directory_link(Path(dst), outside)
+        rename(self, src, src_name, dst, dst_name)
+
+    monkeypatch.setattr(delete._PathTree, "rename", swap_holder_then_rename)
+
+    outcome = delete.reclaim(candidate, _proved, apply=True)
+
+    assert outcome.action == "kept"
+    assert outcome.proof.reason == "changed-after-proof"
+    assert (outside / "keep.txt").read_text() == "keep"
+    moved = [entry for entry in outside.iterdir() if entry.name != "keep.txt"]
+    assert len(moved) == 1
+    assert (moved[0] / "a.txt").read_text() == "a"
+    assert (moved[0] / "sub" / "b.txt").read_text() == "b"
+
+
 def test_given_a_read_only_file_in_a_proved_tree_when_reclaimed_then_it_is_removed(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

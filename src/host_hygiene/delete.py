@@ -429,6 +429,8 @@ def reclaim(
         except PermissionError:
             _drop_holder(tree, quarantine, hname, held)
             return _kept(target, "quarantine", "rename-denied")
+        if tree.ref_identity(holder) != held:
+            raise _Changed()
         moved = Path(real_root) / QUARANTINE_DIR / hname / qname
         if tree.identity(holder, qname) != candidate.identity:
             return Outcome(str(moved), refused("identity", CHANGED), "kept")
