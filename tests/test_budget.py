@@ -6,6 +6,8 @@ import os
 import sys
 import time
 
+from conftest import BUDGET_SECONDS, SLOW_SECONDS
+
 from host_hygiene import classes, proof
 from host_hygiene.run import cursor_path, run_pass
 
@@ -33,7 +35,7 @@ def _runs(setup, name: str) -> int:
 
 
 def _budget_pass(setup) -> None:
-    slow = _counting(setup, "slow", sleep=4.0)
+    slow = _counting(setup, "slow", sleep=SLOW_SECONDS)
     later = _counting(setup, "later")
     setup.write(
         f"""
@@ -51,7 +53,7 @@ def _budget_pass(setup) -> None:
         name = "fast"
         classes = ["slow", "later"]
         every_seconds = 300
-        time_budget_seconds = 3
+        time_budget_seconds = {BUDGET_SECONDS}
         on = ["session-end"]
         """
     )

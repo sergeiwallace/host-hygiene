@@ -40,6 +40,9 @@ CHILD_PYTHON = (
     getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
 )
 START_GAP_SECONDS = 0.03
+TIME_SCALE = float(os.environ.get("HOST_HYGIENE_TEST_TIME_SCALE", "1"))
+BUDGET_SECONDS = 3 * TIME_SCALE
+SLOW_SECONDS = 4 * TIME_SCALE
 
 
 class Children:
