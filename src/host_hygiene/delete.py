@@ -77,16 +77,35 @@ if sys.platform == "win32":
             time.sleep(SHARING_RETRY_SECONDS)
             return _open_entry(kernel32, path, access)
 
-    def _clear_readonly(kernel32, handle) -> None:
+    def _set_attributes(kernel32, handle, attributes: int) -> bool:
+        basic = _BasicInfo(0, 0, 0, 0, attributes or _ATTRIBUTE_NORMAL)
+        return bool(
+            kernel32.SetFileInformationByHandle(
+                handle, _FILE_BASIC_INFO, ctypes.byref(basic), ctypes.sizeof(basic)
+            )
+        )
+
+    def _clear_readonly(kernel32, handle) -> int | None:
         info = _ByHandleFileInformation()
         if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            return
+            return None
         if not info.dwFileAttributes & _ATTRIBUTE_READONLY:
-            return
-        attributes = info.dwFileAttributes & ~_ATTRIBUTE_READONLY
-        basic = _BasicInfo(0, 0, 0, 0, attributes or _ATTRIBUTE_NORMAL)
-        kernel32.SetFileInformationByHandle(
-            handle, _FILE_BASIC_INFO, ctypes.byref(basic), ctypes.sizeof(basic)
+            return None
+        original = info.dwFileAttributes
+        if not _set_attributes(kernel32, handle, original & ~_ATTRIBUTE_READONLY):
+            return None
+        return original
+
+    def _set_disposition(kernel32, handle) -> bool:
+        set_info = kernel32.SetFileInformationByHandle
+        extended = _DispositionInfoEx(_DISPOSITION_FLAGS)
+        if set_info(
+            handle, _FILE_DISPOSITION_INFO_EX, ctypes.byref(extended), ctypes.sizeof(extended)
+        ):
+            return True
+        plain = _DispositionInfo(1)
+        return bool(
+            set_info(handle, _FILE_DISPOSITION_INFO, ctypes.byref(plain), ctypes.sizeof(plain))
         )
 
     def _delete_by_handle(path: str, expected: Identity) -> None:
@@ -95,16 +114,13 @@ if sys.platform == "win32":
         try:
             if _handle_identity(kernel32, handle) != expected:
                 raise _Changed()
-            _clear_readonly(kernel32, handle)
-            set_info = kernel32.SetFileInformationByHandle
-            extended = _DispositionInfoEx(_DISPOSITION_FLAGS)
-            size = ctypes.sizeof(extended)
-            if set_info(handle, _FILE_DISPOSITION_INFO_EX, ctypes.byref(extended), size):
+            original = _clear_readonly(kernel32, handle)
+            if _set_disposition(kernel32, handle):
                 return
-            plain = _DispositionInfo(1)
-            if set_info(handle, _FILE_DISPOSITION_INFO, ctypes.byref(plain), ctypes.sizeof(plain)):
-                return
-            raise PermissionError(f"winerror-{ctypes.get_last_error()}")
+            error = ctypes.get_last_error()
+            if original is not None:
+                _set_attributes(kernel32, handle, original)
+            raise PermissionError(f"winerror-{error}")
         finally:
             kernel32.CloseHandle(handle)
 
