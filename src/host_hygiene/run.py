@@ -11,7 +11,6 @@ from typing import Any
 from host_hygiene import delete, history, measure, policy, process, state
 from host_hygiene import proof as _proof
 from host_hygiene.classes import (
-    COMMAND_KINDS,
     DEAD_SINCE_KEEP_SECONDS,
     AgeResidueClass,
     ClassReport,
@@ -236,6 +235,13 @@ def _path_class(
     return None
 
 
+def _broker_timed_out(outcome: Outcome) -> bool:
+    return outcome.action == "kept" and (outcome.proof.stage, outcome.proof.reason) == (
+        "signal",
+        "timeout",
+    )
+
+
 def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassReport, apply: bool):
     found_all = list(engine.candidates(ctx))
     for position, candidate in enumerate(found_all):
@@ -255,6 +261,9 @@ def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassRepo
             broker=ctx.config.package.signal_broker,
             broker_timeout=budget[0],
         )
+        if budget[1] and _broker_timed_out(outcome):
+            _deferred(ctx, report, len(found_all) - position)
+            return
         if outcome.reclaimed:
             ctx.processes_changed()
         report.record(outcome)
@@ -284,8 +293,10 @@ def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str,
         return "", ""
     budget = process.bounded_timeout(PRE_RUN_TIMEOUT_SECONDS, deadline)
     if budget is None:
-        return "failing", "pre-run-not-started"
+        return "deferred", "pre-run-not-started"
     result = process.run_command(config.package.pre_run, timeout=budget[0])
+    if budget[1] and result.reason == "timeout":
+        return "deferred", "pre-run-event-deadline"
     if result.returncode == 0:
         return "", ""
     if result.returncode == HELD_EXIT:
@@ -383,12 +394,8 @@ def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: P
         result.outcome = "partial-deferred"
 
 
-def _command_deferred(config: Config, result: PassResult) -> bool:
-    for row in result.classes:
-        klass = config.classes.get(row.get("class", ""))
-        if row.get("status") == "deferred" and klass is not None and klass.kind in COMMAND_KINDS:
-            return True
-    return False
+def _any_deferred(result: PassResult) -> bool:
+    return any(row.get("status") == "deferred" for row in result.classes)
 
 
 def _residency_unknown(result: PassResult) -> bool:
@@ -411,6 +418,10 @@ def _locked_pass(
     outcome, reason = _pre_run(config, result.trigger, event_deadline)
     if outcome == "failing":
         result.outcome, result.reason = outcome, reason
+        return record(config, result)
+    if outcome == "deferred":
+        result.outcome, result.reason = "partial-deferred", reason
+        result.event_deadline = True
         return record(config, result)
     now = time.time()
     measured = _measure(config, now)
@@ -435,7 +446,7 @@ def _locked_pass(
     )
     _classes(config, pass_name, ctx, result)
     _purge_quarantine(config, pass_name, ctx, result)
-    result.event_deadline = event_bound and _command_deferred(config, result)
+    result.event_deadline = event_bound and _any_deferred(result)
     if ctx.unreadable and _residency_unknown(result):
         result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
     dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)

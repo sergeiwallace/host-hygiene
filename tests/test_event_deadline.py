@@ -8,9 +8,10 @@ import sys
 import time
 
 import psutil
-from conftest import TIME_SCALE, cli_json, dead_owner_root
+from conftest import OWNER_ROOT_PASS, TIME_SCALE, alive, cli_json, dead_owner_root
 
-from host_hygiene import delete, health, history, run, trigger
+from host_hygiene import delete, health, history, owner, run, trigger
+from host_hygiene.classes import CommandClass, OwnerProcessClass
 from host_hygiene.run import cursor_path
 
 BUDGET = 1.0 * TIME_SCALE
@@ -378,3 +379,185 @@ def test_given_a_deferred_pass_when_run_deferred_follows_a_scheduled_run_then_it
         "deferred",
         "event-deadline",
     )
+
+
+def _pre_run_config(setup, children):
+    script = _sleeper(setup, "pre")
+    _sleep_for(setup, "pre", 20 * TIME_SCALE)
+    setup.write(OWNER_ROOT_PASS, package=f'pre_run = ["{_exe()}", "{script}"]')
+    _budget(setup, BUDGET)
+    root, owner_process = dead_owner_root(setup, children)
+    children.stop(owner_process)
+    return root
+
+
+def test_given_a_slow_pre_run_cut_by_three_event_drains_then_status_is_not_failing(
+    setup, children, capsys, monkeypatch
+):
+    root = _pre_run_config(setup, children)
+    config = setup.load()
+
+    for _ in range(3):
+        started = time.monotonic()
+        trigger.on_event("session-end", config=config, pid=os.getpid())
+        assert time.monotonic() - started < BUDGET + MARGIN
+
+    records = _records(setup, "fast")
+    assert [(r["outcome"], r["event_deadline"], r["classes"]) for r in records] == [
+        ("partial-deferred", True, [])
+    ] * 3
+    assert root.exists()
+    assert not cursor_path(config, "fast").exists()
+    assert health.last_success(config, "fast") is None
+    assert _status(setup, capsys)["verdict"] == "never"
+
+    unstarted = run.run_pass(config, "fast", deadline=time.monotonic() - 1, event_bound=True)
+
+    assert (unstarted.outcome, unstarted.reason) == ("partial-deferred", "pre-run-not-started")
+    assert unstarted.event_deadline is True
+    assert root.exists()
+
+    monkeypatch.setattr(run, "PRE_RUN_TIMEOUT_SECONDS", BUDGET)
+    value = _scheduled(setup, capsys)
+
+    assert (value["outcome"], value["reason"], value["event_deadline"]) == (
+        "failing",
+        "timeout",
+        False,
+    )
+    assert root.exists()
+
+
+def _broker_config(setup, children):
+    broker = _sleeper(setup, "broker")
+    setup.write(
+        """
+        [[class]]
+        name = "leftovers"
+        kind = "owner-process"
+        roots = ["tmp"]
+        grace_seconds = 0
+        term_seconds = 5
+
+        [[pass]]
+        name = "fast"
+        classes = ["leftovers"]
+        every_seconds = 300
+        on = ["session-end"]
+        """,
+        package=f'signal_broker = ["{_exe()}", "{broker}"]',
+    )
+    owner_process = children.start()
+    root = owner.create_root(
+        setup.root, label="brokered", pid=owner_process.pid, producer="test", broker_ref={}
+    )
+    leftover = children.start(cwd=root, marker=root)
+    children.stop(owner_process)
+    return leftover
+
+
+def _event_bound_pass(config):
+    return run.run_pass(
+        config,
+        "fast",
+        trigger="session-end",
+        deadline=time.monotonic() + BUDGET,
+        event_bound=True,
+    )
+
+
+def test_given_a_broker_killed_by_the_event_cap_then_the_class_is_deferred_and_neutral(
+    setup, children, monkeypatch
+):
+    monkeypatch.setattr(run.process, "signal_route", lambda platform=None: "broker")
+    leftover = _broker_config(setup, children)
+    _sleep_for(setup, "broker", 20 * TIME_SCALE)
+    config = setup.load()
+
+    started = time.monotonic()
+    result = _event_bound_pass(config)
+
+    assert time.monotonic() - started < BUDGET + MARGIN
+    row = _class(result.as_json(), "leftovers")
+    assert (row["status"], row["refused"], row["deferred"]) == ("deferred", {}, 1)
+    assert (result.outcome, result.event_deadline) == ("partial-deferred", True)
+    assert len(_log(setup, "broker")) == 1
+    assert alive(leftover)
+    assert json.loads(cursor_path(config, "fast").read_text())["class_index"] == 0
+    assert health.last_success(config, "fast") is None
+
+
+def test_given_no_time_left_for_the_broker_then_it_is_not_started_and_the_record_is_neutral(
+    setup, children, monkeypatch
+):
+    monkeypatch.setattr(run.process, "signal_route", lambda platform=None: "broker")
+    leftover = _broker_config(setup, children)
+    _sleep_for(setup, "broker", 0)
+    config = setup.load()
+    real_candidates = OwnerProcessClass.candidates
+
+    def candidates_past_the_deadline(engine, ctx):
+        found = list(real_candidates(engine, ctx))
+        time.sleep(max(0.0, ctx.deadline - time.monotonic()) + 0.01)
+        return found
+
+    monkeypatch.setattr(OwnerProcessClass, "candidates", candidates_past_the_deadline)
+
+    result = _event_bound_pass(config)
+
+    row = _class(result.as_json(), "leftovers")
+    assert (row["status"], row["deferred"]) == ("deferred", 1)
+    assert (result.outcome, result.event_deadline) == ("partial-deferred", True)
+    assert _log(setup, "broker") == []
+    assert alive(leftover)
+    assert health.last_success(config, "fast") is None
+
+
+def test_given_the_event_deadline_passes_between_classes_then_the_record_is_neutral(
+    setup, children, capsys, monkeypatch
+):
+    quick = _sleeper(setup, "quick")
+    _sleep_for(setup, "quick", 0)
+    setup.write(
+        f"""
+        [[class]]
+        name = "quick"
+        kind = "command"
+        run = ["{_exe()}", "{quick}"]
+
+        [[class]]
+        name = "scratch"
+        kind = "owner-root"
+        roots = ["tmp"]
+        grace_seconds = 0
+
+        [[pass]]
+        name = "fast"
+        classes = ["quick", "scratch"]
+        every_seconds = 300
+        on = ["session-end"]
+        """
+    )
+    _budget(setup, BUDGET)
+    root, owner_process = dead_owner_root(setup, children)
+    children.stop(owner_process)
+    config = setup.load()
+    real_execute = CommandClass.execute
+
+    def execute_until_the_deadline(engine, ctx):
+        report = real_execute(engine, ctx)
+        time.sleep(max(0.0, ctx.deadline - time.monotonic()) + 0.01)
+        return report
+
+    monkeypatch.setattr(CommandClass, "execute", execute_until_the_deadline)
+
+    trigger.on_event("session-end", config=config, pid=os.getpid())
+
+    [cut] = _records(setup, "fast")
+    assert (cut["outcome"], cut["event_deadline"]) == ("partial-deferred", True)
+    assert _class(cut, "quick")["status"] == "completed"
+    assert _class(cut, "scratch")["status"] == "deferred"
+    assert root.exists()
+    assert json.loads(cursor_path(config, "fast").read_text())["class_index"] == 1
+    assert health.last_success(config, "fast") is None
+    assert _status(setup, capsys)["verdict"] == "never"

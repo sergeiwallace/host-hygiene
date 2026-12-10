@@ -45,7 +45,6 @@ OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 EVENT_DEADLINE = "event-deadline"
-COMMAND_KINDS = ("tool-command", "command")
 
 
 @dataclass
