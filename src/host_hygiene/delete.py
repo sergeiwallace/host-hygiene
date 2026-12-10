@@ -44,6 +44,7 @@ RENAME_DENIED = "rename-denied"
 RENAME_FAILED = "rename-failed"
 _FILE_RENAME_INFORMATION = 10
 _ALREADY_EXISTS = (80, 183)
+_ACCESS_DENIED = (5,)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -90,6 +91,8 @@ def _rename_by_handle(ntdll, source, root, name: str) -> None:
     detail = f"NtSetInformationFile:winerror-{code}:ntstatus-0x{status & 0xFFFFFFFF:08x}"
     if code in _ALREADY_EXISTS:
         raise FileExistsError(errno.EEXIST, detail)
+    if code in _ACCESS_DENIED:
+        raise _MoveRefused(RENAME_DENIED, detail)
     raise _MoveRefused(RENAME_FAILED, detail)
 
 

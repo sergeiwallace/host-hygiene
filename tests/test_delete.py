@@ -604,6 +604,7 @@ def test_given_a_candidate_that_vanishes_at_the_move_then_it_is_kept_as_vanished
 
 
 _STATUS_INVALID_PARAMETER = 0xC000000D - (1 << 32)
+_STATUS_ACCESS_DENIED = 0xC0000022 - (1 << 32)
 _STATUS_OBJECT_NAME_COLLISION = 0xC0000035 - (1 << 32)
 
 
@@ -617,7 +618,11 @@ class _FakeNtdll:
         return self.status
 
     def RtlNtStatusToDosError(self, status):
-        return {_STATUS_INVALID_PARAMETER: 87, _STATUS_OBJECT_NAME_COLLISION: 183}[status]
+        return {
+            _STATUS_INVALID_PARAMETER: 87,
+            _STATUS_ACCESS_DENIED: 5,
+            _STATUS_OBJECT_NAME_COLLISION: 183,
+        }[status]
 
 
 def test_given_a_holder_handle_when_renamed_by_handle_then_the_call_is_relative_to_that_handle():
@@ -638,6 +643,14 @@ def test_given_the_rename_by_handle_fails_when_called_then_the_status_and_error_
 
     assert refusal.value.reason == delete.RENAME_FAILED
     assert refusal.value.detail == "NtSetInformationFile:winerror-87:ntstatus-0xc000000d"
+
+
+def test_given_the_rename_by_handle_is_denied_when_called_then_it_is_recorded_as_rename_denied():
+    with pytest.raises(delete._MoveRefused) as refusal:
+        delete._rename_by_handle(_FakeNtdll(_STATUS_ACCESS_DENIED), 11, 22, "0123abcd")
+
+    assert refusal.value.reason == delete.RENAME_DENIED
+    assert refusal.value.detail == "NtSetInformationFile:winerror-5:ntstatus-0xc0000022"
 
 
 def test_given_the_rename_target_exists_when_renamed_by_handle_then_it_is_not_replaced():
