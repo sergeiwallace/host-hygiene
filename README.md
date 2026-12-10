@@ -137,7 +137,10 @@ Class kinds:
   residency alone keeps the root. One pid is signalled at a time; there is no group signal.
 - `age-residue` removes entries matching `match` (and not `exclude`) older than
   `min_age_seconds` (at least 600). It must list its proofs in `require`, from `not-resident`,
-  `no-flock` and `visible`.
+  `no-flock` and `visible`. `no-flock` probes every file in a directory candidate, and a
+  regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
+  device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
+  `flock/unknown` and is kept.
 - `tool-command` runs a tool's own cleanup command. `run` may use `{volume}` (the path of the
   `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
   `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
@@ -171,6 +174,26 @@ fires it.
   `pressure` event.
 
 A pass started by pressure skips `pre_run`, so it is never held.
+
+### Event deadlines
+
+A pass that an event drain runs because its `on` lists the event, or that `run_deferred`
+resumes, has one deadline: the earlier of the drain's remaining `event_budget_seconds` and the
+pass's own `time_budget_seconds`. Every subprocess such a pass starts (a `command` or
+`tool-command` class, `pre_run`, `delete_veto` and `signal_broker`) gets the smaller of its own
+timeout and the time left before that deadline, and is not started when no time is left, so an
+event drain stays within its budget. A class command that is not started, or is killed by that deadline
+before its own timeout, is recorded `deferred` with its cursor saved, and the pass record
+carries `event_deadline: true`. Unless another class in it failed, `status` counts such a
+record as neither a success nor a failure: it does not set the last success, and it neither
+breaks nor extends a run of failing records. A command that reaches its own configured timeout is `failing` on every path. A
+`delete_veto` that is not started or does not answer keeps its whole batch, and a `pre_run`
+that is not started or does not finish fails the pass before any class runs.
+
+A scheduled `run --pass`, and a pass the hook backend runs because it is overdue (`hook-due`),
+give each command its own configured timeout. `event install` runs only the passes whose `on`
+lists `install`, never a `hook-due` pass or a deferred one, so the installer's call stays
+within the event budget on every backend; the next event runs whatever is overdue.
 
 ## Schedulers
 
@@ -261,6 +284,18 @@ or through `Start-Process` on Windows.
   `ReplaceIfExists` off on Windows. An entry created at the original name in the meantime
   survives, and the candidate stays in quarantine with `identity/restore-target-exists` and a
   `moved_to` read from the held handle.
+- On Linux and macOS, a directory without owner write or search permission (a Go module
+  cache, say) is made removable inside the delete. Just before the move into quarantine, a
+  candidate root without owner write gets owner write, through the fd whose identity matched
+  the proof; a failed move, a failed re-proof and a moved holder put the candidate back and
+  restore that root's mode. After the holder and manifest checks pass, the removal walk adds
+  owner read, write and search to each directory of the quarantined candidate through the fd
+  it holds. Both grants add bits and never clear one, and touch only a directory owned by the
+  effective user on the candidate's device, opened without following a symlink; a regular
+  file, a symlink and anything outside the candidate keep their modes, and a dry run changes
+  none. A tree with a directory the user cannot read or search fails the manifest scan and is
+  kept as `manifest/unknown`, before any proof and with no mode changed. A removal that still
+  fails leaves the candidate in quarantine for the next pass to retry.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
