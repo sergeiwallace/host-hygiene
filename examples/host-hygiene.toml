@@ -9,13 +9,24 @@ event_budget_seconds = 60
 delete_veto = []
 scheduler = "native"
 pre_run = []
-# A same-user process whose open files and cwd cannot be read keeps every root, because it
-# might hold a file in one. Each entry here is a declared trust that the matching process holds
-# no file in a reap root. Two forms, POSIX only:
-#   { exe = "/usr/sbin/example-daemon" }  its executable resolves to this root-owned,
-#                                          read-only path
-#   { name = "sshd", root_parent = "sshd" }  its name is sshd and its parent (not pid 1) is a
-#                                          root-owned sshd that started before it
+# A process whose open files and cwd cannot be read keeps every root, because it might hold a
+# file in one. Each entry declares that the named executable never holds files under a reap
+# root, and a matching process is then ignored for every root. List only what this host's own
+# `status` output names.
+#   { exe = "/usr/sbin/example-daemon" }     its executable resolves to exactly this path,
+#                                             owned by root (Windows: SYSTEM, Administrators
+#                                             or TrustedInstaller), not writable by you, and
+#                                             on macOS SIP-restricted
+#   { name = "sshd", root_parent = "sshd" }  its parent is an older root-owned sshd (Linux, macOS)
+# macOS examples, exact paths:
+#   { exe = "/usr/bin/login" },
+#   { exe = "/usr/libexec/lsd" },
+#   { exe = "/usr/libexec/UserEventAgent" },
+#   { exe = "/usr/libexec/nsurlsessiond" },
+#   { exe = "/usr/libexec/knowledge-agent" },
+#   { exe = "/usr/libexec/routined" },
+# Windows: no example. Add only single-purpose OS executables that `status` names on the
+# host, by exact path, after checking them; svchost.exe hosts per-user services, so never it.
 residency_unreadable_allow = []
 
 [[volume]]

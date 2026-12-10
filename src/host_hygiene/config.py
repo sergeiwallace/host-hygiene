@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -239,9 +241,8 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
         if not all(isinstance(v, str) and v.strip() for v in item.values()):
             check.add(f"{at}: every value must be a non-empty string")
         elif keys == {"exe"}:
-            if platform == "windows":
-                check.add(f"{at}: the exe form is not supported on Windows")
-            elif not os.path.isabs(item["exe"]):
+            flavour = ntpath if platform == "windows" else posixpath
+            if not flavour.isabs(item["exe"]):
                 check.add(f"{at}: exe must be an absolute path")
             else:
                 entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
