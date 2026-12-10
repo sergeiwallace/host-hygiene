@@ -118,13 +118,13 @@ Class kinds:
   reading at the event's time and waits until it is as old as the largest `grace_seconds` of the
   `owner-root` and `owner-process` classes in the passes it runs, then runs them within
   `event_budget_seconds`, so the wait never uses up the budget. When those passes finish inside
-  the budget, the exit itself reaps the root. The whole drain keeps one deadline, that grace wait
-  plus the budget, counted from when it starts, including the rounds for events that arrive
-  while it waits; those events return at once. When the deadline passes, events still queued
-  stay queued and the passes not yet run are recorded `deferred`, for the next event or fast
-  pass. A process that dies with no event (a crash, a kill) is
-  reaped by a later fast pass once `grace_seconds` have passed since the pass that first read it
-  DEAD. `config check` refuses an `event_budget_seconds` below the largest `term_seconds` of the
+  the budget, the exit itself reaps the root. The whole drain keeps one deadline, the grace wait
+  it actually took plus the budget, counted from when it starts, including the rounds for events
+  that arrive while it waits; those events return at once. An event that names no owner still in
+  its grace (`install`, `pressure`, `manual`) gets the budget alone. When the deadline passes,
+  events still queued stay queued and the passes not yet run are recorded `deferred`, for the
+  next event or fast pass. A process that dies with no event (a crash, a kill) is reaped by a
+  later fast pass once `grace_seconds` have passed since the pass that first read it DEAD. `config check` refuses an `event_budget_seconds` below the largest `term_seconds` of the
   evented `owner-process` classes plus 30 seconds.
 - `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
   runs as the same user, started after the owner (compared by start token), is still in the
