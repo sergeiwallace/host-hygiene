@@ -163,11 +163,11 @@ def _wait_for_grace(items: list[dict], allowance: float) -> float:
     readies = [r for r in (_ready(item) for item in items) if r is not None]
     if not readies:
         return 0.0
-    delay = min(max(readies) - time.time(), allowance)
-    if delay <= 0:
-        return 0.0
+    target = max(readies)
     started = time.monotonic()
-    time.sleep(delay)
+    limit = started + allowance
+    while (delay := min(target - time.time(), limit - time.monotonic())) > 0:
+        time.sleep(delay)
     return time.monotonic() - started
 
 
