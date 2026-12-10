@@ -72,7 +72,7 @@ class VanishedProcess(FakeProcess):
 
 
 def _user() -> int:
-    return os.getuid() if hasattr(os, "getuid") else 0
+    return os.getuid() if hasattr(os, "getuid") else 1000
 
 
 def _child(name: str = "helper", *, exe: str | None = None, started: float = 200.0):
