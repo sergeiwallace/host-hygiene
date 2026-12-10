@@ -68,7 +68,8 @@ state_dir = "auto"          # history, cursors, the event queue, the scheduler r
 event_budget_seconds = 120  # time for an event's passes after its grace wait; >= term_seconds + 30
 delete_veto = []            # argv run with candidate paths on stdin; a printed path is kept
 scheduler = "native"        # native; hook only inside a profile, with a reason
-pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail
+pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail;
+                            # a held pass still measures, see Pressure and pre_run
 signal_broker = []          # macOS: argv that receives one signal request as JSON on stdin
 signal_keep_exe = []        # executables that are never signalled
 manifest_limit = 50000      # descendants bound at proof time; over it the proof is unknown
@@ -146,6 +147,26 @@ Class kinds:
 
 A profile overlay may add or retune classes and passes, but may not change a class's `kind` or
 `require`.
+
+### Pressure and pre_run
+
+A pass that runs or is held measures every `[[volume]]` and records the readings with each
+volume's tier and time-to-full. A volume is under pressure when its tier is `act` or
+`critical`, or when it would fill within `time_to_full_minutes`. A volume that cannot be read is `unknown`. When a pass that was not
+started by pressure finishes with a volume under pressure or `unknown`, it fires the `pressure`
+event in its own process, as `host-hygiene event pressure` would, so the passes whose `on` lists
+`pressure` run at the priority of the unit or command that started the pass.
+
+`pre_run` runs before each pass that was not started by pressure:
+
+- Exit 0 runs the pass.
+- Exit 75 holds it. A held pass still measures its volumes and records them, runs no class and
+  deletes nothing. It fires the `pressure` event only when a volume is `act` or `critical` by
+  its reading, or filling by time-to-full; an `unknown` volume does not override the hold.
+- Any other exit records the pass `failing` before it measures anything, and fires no
+  `pressure` event.
+
+A pass started by pressure skips `pre_run`, so it is never held.
 
 ## Schedulers
 
@@ -243,7 +264,8 @@ or through `Start-Process` on Windows.
   `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
 - `apply = false` plans only. A dry run changes nothing.
-- `pre_run` exiting 75 holds the pass with nothing deleted; a pass started by pressure skips it.
+- `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act`,
+  `critical` or filling still fires the pressure pass; a pass started by pressure skips it.
 
 ## Unreadable processes and the allow list
 
