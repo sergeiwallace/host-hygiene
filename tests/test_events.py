@@ -8,7 +8,14 @@ import sys
 import time
 
 import pytest
-from conftest import OWNER_ROOT_PASS, cli_json, dead_owner_root, run_cli
+from conftest import (
+    BUDGET_SECONDS,
+    OWNER_ROOT_PASS,
+    SLOW_SECONDS,
+    cli_json,
+    dead_owner_root,
+    run_cli,
+)
 
 from host_hygiene import history, trigger
 from host_hygiene.run import record, run_pass
@@ -105,7 +112,7 @@ def test_given_a_busy_worker_when_an_event_arrives_then_it_is_queued_for_that_wo
 
 
 def _budget_config(setup) -> None:
-    slow = _counting_command(setup, "slow", sleep=1.5)
+    slow = _counting_command(setup, "slow", sleep=SLOW_SECONDS)
     later = _counting_command(setup, "later")
     setup.write(
         f"""
@@ -139,7 +146,9 @@ def _budget_config(setup) -> None:
         """.replace("classes = []", 'classes = ["later"]'),
         package="",
     )
-    text = setup.file.read_text().replace("event_budget_seconds = 120", "event_budget_seconds = 1")
+    text = setup.file.read_text().replace(
+        "event_budget_seconds = 120", f"event_budget_seconds = {BUDGET_SECONDS}"
+    )
     setup.file.write_text(text)
 
 

@@ -36,6 +36,7 @@ BUILTIN_EVENTS = (
     "manual",
 )
 MIN_AGE_FLOOR_SECONDS = 600
+DEFAULT_QUARANTINE_GRACE_SECONDS = 86400.0
 DEFAULT_MIN_AGE_SECONDS = 21600
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -54,6 +55,7 @@ PACKAGE_KEYS = {
     "signal_broker",
     "signal_keep_exe",
     "manifest_limit",
+    "quarantine_grace_seconds",
     "residency_unreadable_allow",
 }
 VOLUME_KEYS = {"name", "path"}
@@ -113,6 +115,7 @@ class PackageConfig:
     signal_broker: tuple[str, ...] = ()
     signal_keep_exe: tuple[str, ...] = ()
     manifest_limit: int = DEFAULT_MANIFEST_LIMIT
+    quarantine_grace_seconds: float = DEFAULT_QUARANTINE_GRACE_SECONDS
     residency_unreadable_allow: tuple[AllowEntry, ...] = ()
 
 
@@ -400,6 +403,10 @@ def _package(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         check.add("[package] manifest_limit must be a positive integer")
         limit = DEFAULT_MANIFEST_LIMIT
+    grace = table.get("quarantine_grace_seconds", DEFAULT_QUARANTINE_GRACE_SECONDS)
+    if not _number(grace) or grace < MIN_AGE_FLOOR_SECONDS:
+        check.add(f"[package] quarantine_grace_seconds must be a number >= {MIN_AGE_FLOOR_SECONDS}")
+        grace = DEFAULT_QUARANTINE_GRACE_SECONDS
     for key in (
         "delete_veto",
         "pre_run",
@@ -436,6 +443,7 @@ def _package(
         signal_broker=lists["signal_broker"],
         signal_keep_exe=lists["signal_keep_exe"],
         manifest_limit=limit,
+        quarantine_grace_seconds=float(grace),
         residency_unreadable_allow=_allow_entries(
             table.get("residency_unreadable_allow", []),
             check,

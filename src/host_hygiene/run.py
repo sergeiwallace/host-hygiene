@@ -19,6 +19,7 @@ from host_hygiene.classes import (
     DeadSince,
     OwnerProcessClass,
     OwnerRootClass,
+    QuarantinePurge,
     RunContext,
     build,
 )
@@ -36,6 +37,7 @@ PRE_RUN_TIMEOUT_SECONDS = 300.0
 PRESSURE_STATE_FILE = "pressure-state.json"
 DEAD_SINCE_KEEP_SECONDS = 7 * 86400
 HISTORY_WINDOW_SECONDS = 3600
+PURGE_KINDS = ("owner-root", "age-residue")
 
 
 def history_root(config: Config) -> Path:
@@ -365,6 +367,41 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
         state.write_json(cursor_path(config, pass_name), {})
 
 
+def _purge_roots(config: Config, pass_name: str, dry_run: bool) -> dict[Path, bool]:
+    roots: dict[Path, bool] = {}
+    for name in config.passes[pass_name].classes:
+        klass = config.classes[name]
+        if klass.kind not in PURGE_KINDS:
+            continue
+        applies = config.class_apply(klass) and not dry_run
+        for root in klass.roots:
+            if root in config.roots:
+                path = config.roots[root].path
+                roots[path] = roots.get(path, False) or applies
+    return roots
+
+
+def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
+    roots = _purge_roots(config, pass_name, ctx.dry_run)
+    if not roots or ctx.expired():
+        return
+    report = ClassReport(QuarantinePurge.name, QuarantinePurge.kind)
+    try:
+        for apply in (True, False):
+            chosen = sorted(path for path, applies in roots.items() if applies is apply)
+            if chosen:
+                _path_class(QuarantinePurge(chosen), ctx, report, apply, None)
+    except OSError as error:
+        report.status = "failing"
+        report.reason = f"{type(error).__name__}-{error.errno}"
+    result.classes.append(report.as_json())
+    if report.status == "failing":
+        result.outcome = "failing"
+        result.reason = result.reason or f"{report.name}:{report.reason}"
+    elif report.status == "deferred" and result.outcome != "failing":
+        result.outcome = "partial-deferred"
+
+
 def _residency_unknown(result: PassResult) -> bool:
     return any(
         key.startswith("residency/unreadable")
@@ -404,6 +441,7 @@ def run_pass(
         dead_since = DeadSince.load(config.package.state_dir)
         ctx = RunContext(config, now, seen, dry_run, dead_since, readings, deadline)
         _classes(config, pass_name, ctx, result)
+        _purge_quarantine(config, pass_name, ctx, result)
         if ctx.unreadable and _residency_unknown(result):
             result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
         dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)

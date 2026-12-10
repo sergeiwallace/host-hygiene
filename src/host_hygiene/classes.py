@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 from collections import Counter
@@ -20,6 +21,7 @@ import psutil
 
 from host_hygiene import measure, owner, process, proof, state
 from host_hygiene.config import ClassConfig, Config
+from host_hygiene.delete import QUARANTINE_DIR
 from host_hygiene.proof import (
     PROVED,
     Candidate,
@@ -30,13 +32,13 @@ from host_hygiene.proof import (
     Visibility,
     flock_state,
     refused,
-    tree_files,
+    tree_entries,
     unreadable_cause,
 )
 
 RESERVED_PREFIX = ".host-hygiene"
 DEAD_SINCE_FILE = "owner-dead-since.json"
-AGE_FILE_LIMIT = 10000
+AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 
 
@@ -190,6 +192,56 @@ def _owner_dead_past_grace(
     return record, None
 
 
+class QuarantinePurge:
+    name = "quarantine-purge"
+    kind = "quarantine"
+
+    def __init__(self, roots: list[Path]) -> None:
+        self.roots = roots
+
+    def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
+        for root in self.roots:
+            directory = root / QUARANTINE_DIR
+            try:
+                if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                    continue
+                entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            except OSError:
+                continue
+            for entry in entries:
+                yield Candidate(Path(entry.path), root, self.name)
+
+    def prove(
+        self,
+        candidate: Candidate,
+        ctx: RunContext,
+        *,
+        path: Path | None = None,
+        snapshot: ResidencySnapshot | None = None,
+    ) -> ProofResult:
+        where = path or candidate.path
+        if path is None:
+            newest = _quarantined_at(where)
+            if newest is None:
+                return refused("age", "unknown")
+            if ctx.now - newest < ctx.config.package.quarantine_grace_seconds:
+                return refused("age", "within-grace")
+        refusal = _residency_and_flock(
+            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+        )
+        return refusal or PROVED
+
+
+def _quarantined_at(path: Path) -> float | None:
+    newest = _newest_mtime(path)
+    if newest is None or sys.platform == "win32":
+        return newest
+    try:
+        return max(newest, os.lstat(path).st_ctime)
+    except OSError:
+        return None
+
+
 def _unreadable_detail(found) -> str:
     cause = unreadable_cause(found.unreadable)
     listed = ", ".join(
@@ -253,12 +305,12 @@ def _newest_mtime(path: Path) -> float | None:
     except OSError:
         return None
     if os.path.isdir(path) and not os.path.islink(path):
-        files = tree_files(path, AGE_FILE_LIMIT)
-        if files is None:
+        entries = tree_entries(path, AGE_ENTRY_LIMIT)
+        if entries is None:
             return None
-        for file in files:
+        for entry in entries:
             try:
-                newest = max(newest, os.lstat(file).st_mtime)
+                newest = max(newest, os.lstat(entry).st_mtime)
             except FileNotFoundError:
                 continue
             except OSError:

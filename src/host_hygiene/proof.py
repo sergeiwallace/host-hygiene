@@ -585,6 +585,29 @@ def tree_files(path: Path, limit: int) -> list[Path] | None:
     return found
 
 
+def tree_entries(path: Path, limit: int) -> list[Path] | None:
+    found: list[Path] = []
+    stack = [Path(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        for entry in entries:
+            found.append(Path(entry.path))
+            if len(found) > limit:
+                return None
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+            except OSError:
+                return None
+    return found
+
+
 def flock_state(path: Path) -> FlockState:
     files = tree_files(path, FLOCK_FILE_LIMIT)
     if files is None:

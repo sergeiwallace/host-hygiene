@@ -177,3 +177,12 @@ def test_given_an_undefined_profile_when_loaded_then_it_is_refused(setup):
 
     with pytest.raises(ConfigError, match="not defined"):
         setup.load(profile="missing")
+
+
+def test_given_a_quarantine_grace_under_the_floor_when_checked_then_it_is_refused(setup, capsys):
+    setup.write("", package="quarantine_grace_seconds = 599")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "quarantine_grace_seconds" in err
