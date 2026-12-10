@@ -24,7 +24,11 @@ _TYPE_OPTIONS = {
     USRQUOTA: frozenset({"quota", "usrquota", "usrjquota", "uquota"}),
     GRPQUOTA: frozenset({"grpquota", "grpjquota", "gquota"}),
 }
-_FALLBACK_ERRNOS = frozenset({errno.ENOTBLK, errno.ENODEV, errno.ENOENT, errno.EINVAL})
+_FALLBACK_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ("ENOTBLK", "ENODEV", "ENOENT", "EINVAL")
+    if hasattr(errno, name)
+)
 _ABSENT_ERRNOS = frozenset({errno.ESRCH, errno.ENOSYS})
 _WINDOWS_ENOENT = frozenset({2, 3})
 
