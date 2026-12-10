@@ -26,10 +26,12 @@ from host_hygiene.proof import (
     Outcome,
     ProofResult,
     ResidencySnapshot,
+    Unreadable,
     Visibility,
     flock_state,
     refused,
     tree_files,
+    unreadable_cause,
 )
 
 RESERVED_PREFIX = ".host-hygiene"
@@ -73,6 +75,7 @@ class RunContext:
     deadline: float | None = None
     _snapshot: ResidencySnapshot | None = None
     _keep_exe: frozenset[str] | None = None
+    unreadable: dict[int, Unreadable] = field(default_factory=dict)
 
     def expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -83,7 +86,9 @@ class RunContext:
         return self._snapshot
 
     def fresh_snapshot(self) -> ResidencySnapshot:
-        return ResidencySnapshot.take(allow=self.config.package.residency_unreadable_allow)
+        taken = ResidencySnapshot.take(allow=self.config.package.residency_unreadable_allow)
+        self.unreadable.update({item.pid: item for item in taken.unreadable})
+        return taken
 
     def processes_changed(self) -> None:
         self._snapshot = None
@@ -186,7 +191,12 @@ def _owner_dead_past_grace(
 
 
 def _unreadable_detail(found) -> str:
-    return ", ".join(f"pid {pid} ({name or 'name-unreadable'})" for pid, name in found.unreadable)
+    cause = unreadable_cause(found.unreadable)
+    listed = ", ".join(
+        f"pid {item['pid']} ({item['name']}, {item['exe']})" for item in cause["processes"]
+    )
+    more = f" and {cause['more']} more" if cause["more"] else ""
+    return f"{listed}{more}; see [package] residency_unreadable_allow"
 
 
 def _residency_and_flock(

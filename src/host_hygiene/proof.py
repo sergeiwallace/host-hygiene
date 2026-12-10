@@ -327,11 +327,42 @@ def _real(path: Path) -> str:
 
 
 @dataclass(frozen=True)
+class Unreadable:
+    pid: int
+    name: str
+    exe: str
+    owner_known: bool
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "pid": self.pid,
+            "name": self.name or "unreadable",
+            "exe": self.exe,
+            "owner": "same-user" if self.owner_known else "unknown",
+        }
+
+
+CAUSE_LIMIT = 20
+ALLOW_HINT = (
+    "measure these processes, then declare each trusted one in [package] residency_unreadable_allow"
+)
+
+
+def unreadable_cause(items: Iterable[Unreadable]) -> dict[str, object]:
+    found = sorted(items, key=lambda item: item.pid)
+    return {
+        "processes": [item.as_json() for item in found[:CAUSE_LIMIT]],
+        "more": max(0, len(found) - CAUSE_LIMIT),
+        "hint": ALLOW_HINT,
+    }
+
+
+@dataclass(frozen=True)
 class ResidencyResult:
     state: Residency
     pids: tuple[int, ...] = ()
     reason: str = ""
-    unreadable: tuple[tuple[int, str], ...] = ()
+    unreadable: tuple[Unreadable, ...] = ()
 
 
 @dataclass
@@ -396,14 +427,34 @@ def _root_owned_unwritable(path: str) -> bool:
     return not os.access(path, os.W_OK)
 
 
-def _exe_matches(process: psutil.Process, path: str) -> bool:
+def _read_exe(process: psutil.Process) -> str | None:
     try:
         exe = process.exe()
     except psutil.Error:
+        return None
+    return os.path.realpath(exe) if exe else None
+
+
+def _exe_matches(process: psutil.Process, path: str) -> bool:
+    exe = _read_exe(process)
+    if exe is None:
         return False
-    if not exe or os.path.realpath(exe) != os.path.normpath(path):
+    if sys.platform == "win32":
+        from host_hygiene import winsec
+
+        return winsec.normal(exe) == winsec.normal(path) and winsec.trusted_exe(path)
+    if exe != os.path.normpath(path) or not _root_owned_unwritable(path):
         return False
-    return _root_owned_unwritable(path)
+    if sys.platform == "darwin":
+        try:
+            return bool(_file_flags(path) & SF_RESTRICTED)
+        except OSError:
+            return False
+    return True
+
+
+def _file_flags(path: str) -> int:
+    return getattr(os.stat(path), "st_flags", 0)
 
 
 def _parent_matches(
@@ -447,13 +498,19 @@ def _label(process: psutil.Process) -> str:
         return ""
 
 
+def _unreadable(process: psutil.Process, owner_known: bool) -> Unreadable:
+    return Unreadable(process.pid, _label(process), _read_exe(process) or "unreadable", owner_known)
+
+
+OWNER_UNKNOWN = "unreadable-process-owner-unknown"
+SF_RESTRICTED = getattr(stat, "SF_RESTRICTED", 0x00080000)
 PROCESS_SOURCE: Callable[[], Iterable[psutil.Process]] = psutil.process_iter
 
 
 @dataclass(frozen=True)
 class ResidencySnapshot:
     views: tuple[_ProcessView, ...]
-    unreadable: tuple[tuple[int, str], ...]
+    unreadable: tuple[Unreadable, ...]
 
     @classmethod
     def take(cls, *, allow: Iterable[AllowEntry] = ()) -> ResidencySnapshot:
@@ -476,7 +533,7 @@ class ResidencySnapshot:
                 continue
             except psutil.Error:
                 if not _allowed(process, allowed, table):
-                    unreadable.append((process.pid, _label(process)))
+                    unreadable.append(_unreadable(process, same is True))
         return cls(tuple(views), tuple(unreadable))
 
     def residents(self, path: Path) -> ResidencyResult:
@@ -490,7 +547,9 @@ class ResidencySnapshot:
         if pids:
             return ResidencyResult("resident", pids, "process-in-tree")
         if self.unreadable:
-            return ResidencyResult("unknown", (), "unreadable-same-user-process", self.unreadable)
+            same_user = any(item.owner_known for item in self.unreadable)
+            reason = "unreadable-same-user-process" if same_user else OWNER_UNKNOWN
+            return ResidencyResult("unknown", (), reason, self.unreadable)
         return ResidencyResult("none")
 
 

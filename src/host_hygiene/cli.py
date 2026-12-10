@@ -262,6 +262,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
     else:
         for row in report.passes:
             print(f"{row.name}\t{row.verdict}\tlast_success={row.last_success}")
+            cause = row.residency_unknown
+            if cause:
+                print("  residency unknown: these processes could not be read")
+                for item in cause.get("processes", []):
+                    print(f"    pid {item['pid']}\t{item['name']}\t{item['exe']}")
+                if cause.get("more"):
+                    print(f"    and {cause['more']} more")
+                print(f"  {cause.get('hint', '')}")
     return report.exit_code
 
 

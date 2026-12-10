@@ -43,6 +43,7 @@ class PassStatus:
     last_success: float | None
     last_run: float | None
     last_outcome: str | None
+    residency_unknown: dict[str, Any] | None = None
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -52,6 +53,7 @@ class PassStatus:
             "last_success": self.last_success,
             "last_run": self.last_run,
             "last_outcome": self.last_outcome,
+            "residency_unknown": self.residency_unknown,
         }
 
 
@@ -231,6 +233,7 @@ def status(config: Config, now: float) -> StatusReport:
                 row.last_success,
                 row.last_run,
                 row.last_outcome,
+                read.records[-1].get("residency_unknown") if read.records else None,
             )
         )
     report.owner_roots = _owner_roots(config)
