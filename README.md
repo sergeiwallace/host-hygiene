@@ -225,6 +225,10 @@ has its own rule:
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
   the entry. `name`/`root_parent` fails `config check`.
 
+The template's macOS examples are exact paths measured on one Mac; agents under
+`/System/Library/` are left out because their paths vary. A host adds what its own `status`
+output names.
+
 There is no directory-wide form: a trusted tree would also cover binaries nobody reviewed, such
 as a setuid tool started from inside an owner root.
 

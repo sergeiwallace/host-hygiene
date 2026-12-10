@@ -271,6 +271,29 @@ def test_given_a_root_owned_exe_without_the_sip_flag_then_the_exe_entry_does_not
     _kept(root, report)
 
 
+def _sibling(exe: str) -> str:
+    directory = os.path.dirname(exe)
+    for name in sorted(os.listdir(directory)):
+        candidate = os.path.join(directory, name)
+        if os.path.realpath(candidate) == candidate and candidate != exe:
+            if os.path.isfile(candidate) and not os.path.islink(candidate):
+                return candidate
+    pytest.skip("no sibling executable next to the trusted one")
+
+
+def test_given_a_sibling_of_a_trusted_exe_then_the_exact_entry_does_not_match(
+    setup, children, source, monkeypatch
+):
+    exe = _trusted_exe()
+    sibling = _sibling(exe)
+    monkeypatch.setattr(proof, "_file_flags", lambda path: proof.SF_RESTRICTED)
+    source(_child(exe=sibling), _parent())
+
+    root, report = _run(setup, children, _entry("exe", exe))
+
+    _kept(root, report)
+
+
 def test_given_a_process_whose_owner_cannot_be_read_and_no_entry_then_the_root_is_kept(
     setup, children, source
 ):
