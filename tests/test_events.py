@@ -105,7 +105,7 @@ def test_given_a_busy_worker_when_an_event_arrives_then_it_is_queued_for_that_wo
 
 
 def _budget_config(setup) -> None:
-    slow = _counting_command(setup, "slow", sleep=1.5)
+    slow = _counting_command(setup, "slow", sleep=4.0)
     later = _counting_command(setup, "later")
     setup.write(
         f"""
@@ -139,7 +139,7 @@ def _budget_config(setup) -> None:
         """.replace("classes = []", 'classes = ["later"]'),
         package="",
     )
-    text = setup.file.read_text().replace("event_budget_seconds = 120", "event_budget_seconds = 1")
+    text = setup.file.read_text().replace("event_budget_seconds = 120", "event_budget_seconds = 3")
     setup.file.write_text(text)
 
 

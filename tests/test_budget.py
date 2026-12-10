@@ -33,7 +33,7 @@ def _runs(setup, name: str) -> int:
 
 
 def _budget_pass(setup) -> None:
-    slow = _counting(setup, "slow", sleep=1.5)
+    slow = _counting(setup, "slow", sleep=4.0)
     later = _counting(setup, "later")
     setup.write(
         f"""
@@ -51,7 +51,7 @@ def _budget_pass(setup) -> None:
         name = "fast"
         classes = ["slow", "later"]
         every_seconds = 300
-        time_budget_seconds = 1
+        time_budget_seconds = 3
         on = ["session-end"]
         """
     )
