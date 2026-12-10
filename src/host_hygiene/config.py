@@ -1,0 +1,670 @@
+"""TOML config: load at call time, expand placeholders per OS, apply a profile overlay, check."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tempfile
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import platformdirs
+
+from host_hygiene.policy import Band, band_from_pressure
+from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT, AllowEntry
+
+KINDS = ("owner-root", "owner-process", "age-residue", "tool-command", "command")
+PATH_KINDS = ("owner-root", "owner-process", "age-residue")
+COMMAND_KINDS = ("tool-command", "command")
+REQUIREMENTS = ("not-resident", "no-flock", "visible")
+PLATFORMS = ("linux", "macos", "windows")
+SCHEDULERS = ("native", "hook")
+BUILTIN_EVENTS = (
+    "session-end",
+    "agent-end",
+    "pytest-end",
+    "worktree-removed",
+    "install",
+    "pressure",
+    "low-disk",
+    "manual",
+)
+MIN_AGE_FLOOR_SECONDS = 600
+DEFAULT_MIN_AGE_SECONDS = 21600
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
+PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+CONFIG_ENV = "HOST_HYGIENE_CONFIG"
+RUNTIME_PLACEHOLDERS = ("volume", "shortfall_bytes")
+
+TOP_KEYS = {"package", "volume", "pressure", "root", "class", "pass", "profile", "vars"}
+PACKAGE_KEYS = {
+    "apply",
+    "state_dir",
+    "event_budget_seconds",
+    "delete_veto",
+    "scheduler",
+    "pre_run",
+    "signal_broker",
+    "signal_keep_exe",
+    "manifest_limit",
+    "residency_unreadable_allow",
+}
+VOLUME_KEYS = {"name", "path"}
+ROOT_KEYS = {"name", "path"}
+PRESSURE_KEYS = {
+    "warn_pct",
+    "act_pct",
+    "critical_pct",
+    "exit_margin_pct",
+    "time_to_full_minutes",
+}
+PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds"}
+CLASS_KEYS = {
+    "owner-root": {"name", "kind", "apply", "roots", "grace_seconds"},
+    "owner-process": {"name", "kind", "apply", "roots", "grace_seconds", "term_seconds"},
+    "age-residue": {
+        "name",
+        "kind",
+        "apply",
+        "roots",
+        "match",
+        "exclude",
+        "min_age_seconds",
+        "require",
+    },
+    "tool-command": {"name", "kind", "apply", "run", "timeout_seconds", "volume"},
+    "command": {"name", "kind", "apply", "run", "timeout_seconds"},
+}
+PROFILE_KEYS = {
+    "platform",
+    "reason",
+    "scheduler",
+    "apply",
+    "remove_classes",
+    "remove_passes",
+    "class",
+    "pass",
+}
+PROOF_KEYS = {"kind", "require"}
+
+
+class ConfigError(ValueError):
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class PackageConfig:
+    apply: bool
+    state_dir: Path
+    event_budget_seconds: float
+    delete_veto: tuple[str, ...]
+    scheduler: str
+    scheduler_reason: str
+    pre_run: tuple[str, ...]
+    signal_broker: tuple[str, ...] = ()
+    signal_keep_exe: tuple[str, ...] = ()
+    manifest_limit: int = DEFAULT_MANIFEST_LIMIT
+    residency_unreadable_allow: tuple[AllowEntry, ...] = ()
+
+
+@dataclass(frozen=True)
+class Location:
+    name: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class Pressure:
+    warn_pct: float = 80.0
+    act_pct: float = 90.0
+    critical_pct: float = 95.0
+    exit_margin_pct: float = 5.0
+    time_to_full_minutes: float = 120.0
+
+    @property
+    def band(self) -> Band:
+        return band_from_pressure(
+            warn_pct=self.warn_pct,
+            act_pct=self.act_pct,
+            critical_pct=self.critical_pct,
+            exit_margin_pct=self.exit_margin_pct,
+        )
+
+
+@dataclass(frozen=True)
+class ClassConfig:
+    name: str
+    kind: str
+    apply: bool | None = None
+    roots: tuple[str, ...] = ()
+    grace_seconds: float = 60.0
+    term_seconds: float = 10.0
+    match: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS
+    require: tuple[str, ...] = ()
+    run: tuple[str, ...] = ()
+    timeout_seconds: float = 600.0
+    volume: str | None = None
+
+
+@dataclass(frozen=True)
+class PassConfig:
+    name: str
+    classes: tuple[str, ...]
+    every_seconds: float
+    on: tuple[str, ...]
+    time_budget_seconds: float = 300.0
+
+
+@dataclass(frozen=True)
+class Config:
+    source: Path | None
+    package: PackageConfig
+    volumes: tuple[Location, ...]
+    pressure: Pressure
+    roots: Mapping[str, Location]
+    classes: Mapping[str, ClassConfig]
+    passes: Mapping[str, PassConfig]
+    profile: str | None = None
+    platform: str | None = None
+    vars: Mapping[str, str] = field(default_factory=dict)
+
+    def class_apply(self, klass: ClassConfig) -> bool:
+        return self.package.apply if klass.apply is None else klass.apply
+
+    @property
+    def event_kinds(self) -> frozenset[str]:
+        kinds = set(BUILTIN_EVENTS)
+        for item in self.passes.values():
+            kinds.update(item.on)
+        return frozenset(kinds)
+
+    def effective_json(self) -> dict[str, Any]:
+        return {
+            "source": None if self.source is None else str(self.source),
+            "profile": self.profile,
+            "platform": self.platform,
+            "apply": self.package.apply,
+            "scheduler": self.package.scheduler,
+            "scheduler_reason": self.package.scheduler_reason,
+            "state_dir": str(self.package.state_dir),
+            "event_budget_seconds": self.package.event_budget_seconds,
+            "roots": {name: str(item.path) for name, item in self.roots.items()},
+            "volumes": {item.name: str(item.path) for item in self.volumes},
+            "classes": {
+                name: {"kind": item.kind, "apply": self.class_apply(item)}
+                for name, item in self.classes.items()
+            },
+            "passes": {
+                name: {
+                    "classes": list(item.classes),
+                    "every_seconds": item.every_seconds,
+                    "on": list(item.on),
+                }
+                for name, item in self.passes.items()
+            },
+        }
+
+
+def default_path() -> Path:
+    configured = os.environ.get(CONFIG_ENV)
+    if configured:
+        return Path(configured)
+    return Path(platformdirs.user_config_dir("host-hygiene", appauthor=False)) / "host-hygiene.toml"
+
+
+ALLOW_FORMS = '{ exe = "/abs/path" } or { name = "x", root_parent = "y" }'
+
+
+def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, ...]:
+    where = "[package] residency_unreadable_allow"
+    if not isinstance(value, list):
+        check.add(f"{where} must be a list of tables, each {ALLOW_FORMS}")
+        return ()
+    entries = []
+    for index, item in enumerate(value):
+        at = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            check.add(f"{at} must be a table, {ALLOW_FORMS}; a bare name is not accepted")
+            continue
+        keys = set(item)
+        if not all(isinstance(v, str) and v.strip() for v in item.values()):
+            check.add(f"{at}: every value must be a non-empty string")
+        elif keys == {"exe"}:
+            if platform == "windows":
+                check.add(f"{at}: the exe form is not supported on Windows")
+            elif not os.path.isabs(item["exe"]):
+                check.add(f"{at}: exe must be an absolute path")
+            else:
+                entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
+        elif keys == {"name", "root_parent"}:
+            if platform == "windows":
+                check.add(f"{at}: the name and root_parent form is POSIX only")
+            else:
+                entries.append(AllowEntry(name=item["name"], root_parent=item["root_parent"]))
+        else:
+            check.add(f"{at} has keys {sorted(keys)}; it must be exactly {ALLOW_FORMS}")
+    return tuple(entries)
+
+
+def current_platform() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+def _number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float)
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+class _Checker:
+    def __init__(self) -> None:
+        self.problems: list[str] = []
+
+    def add(self, problem: str) -> None:
+        self.problems.append(problem)
+
+    def keys(self, table: object, allowed: set[str], where: str) -> dict[str, Any]:
+        if not isinstance(table, dict):
+            self.add(f"{where} must be a table")
+            return {}
+        for key in sorted(set(table) - allowed):
+            self.add(f"{where}: unknown key {key!r}")
+        return table
+
+    def tables(self, value: object, where: str) -> list[dict[str, Any]]:
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+            self.add(f"{where} must be an array of tables")
+            return []
+        return value
+
+
+def _class_where(raw: dict[str, Any], where: str) -> str:
+    return f"{where} {raw.get('name', '?')!r}"
+
+
+def _check_class_keys(check: _Checker, raw: dict[str, Any], where: str, kind: object) -> None:
+    allowed = CLASS_KEYS.get(kind) if isinstance(kind, str) else None
+    if allowed is None:
+        allowed = set().union(*CLASS_KEYS.values())
+    check.keys(raw, allowed, _class_where(raw, where))
+
+
+def _merge_overlay(
+    check: _Checker, document: dict[str, Any], profile: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    profiles = document.get("profile", {})
+    if not isinstance(profiles, dict) or profile not in profiles:
+        check.add(f"profile {profile!r} is not defined")
+        return document, {}
+    overlay = check.keys(profiles[profile], PROFILE_KEYS, f"[profile.{profile}]")
+    merged = dict(document)
+    classes = [dict(item) for item in check.tables(document.get("class"), "[[class]]")]
+    passes = [dict(item) for item in check.tables(document.get("pass"), "[[pass]]")]
+    removed_classes = overlay.get("remove_classes", [])
+    removed_passes = overlay.get("remove_passes", [])
+    for key, value in (("remove_classes", removed_classes), ("remove_passes", removed_passes)):
+        if not _strings(value):
+            check.add(f"[profile.{profile}] {key} must list names")
+    if _strings(removed_classes):
+        classes = [c for c in classes if c.get("name") not in removed_classes]
+        for item in passes:
+            if _strings(item.get("classes")):
+                item["classes"] = [c for c in item["classes"] if c not in removed_classes]
+    if _strings(removed_passes):
+        passes = [p for p in passes if p.get("name") not in removed_passes]
+    by_name = {c.get("name"): c for c in classes}
+    for raw in check.tables(overlay.get("class"), f"[[profile.{profile}.class]]"):
+        existing = by_name.get(raw.get("name"))
+        if existing is None:
+            _check_class_keys(check, raw, f"[[profile.{profile}.class]]", raw.get("kind"))
+            classes.append(dict(raw))
+            by_name[raw.get("name")] = classes[-1]
+            continue
+        for key in sorted(PROOF_KEYS & set(raw)):
+            where = f"[[profile.{profile}.class]] {raw.get('name')!r}"
+            check.add(f"{where}: an overlay may not change {key!r}")
+        _check_class_keys(check, raw, f"[[profile.{profile}.class]]", existing.get("kind"))
+        existing.update({k: v for k, v in raw.items() if k not in PROOF_KEYS})
+    pass_by_name = {p.get("name"): p for p in passes}
+    for raw in check.tables(overlay.get("pass"), f"[[profile.{profile}.pass]]"):
+        check.keys(raw, PASS_KEYS, f"[[profile.{profile}.pass]] {raw.get('name', '?')!r}")
+        existing = pass_by_name.get(raw.get("name"))
+        if existing is None:
+            passes.append(dict(raw))
+            pass_by_name[raw.get("name")] = passes[-1]
+        else:
+            existing.update(raw)
+    merged["class"] = classes
+    merged["pass"] = passes
+    return merged, overlay
+
+
+class _Expander:
+    def __init__(self, check: _Checker, values: dict[str, str]) -> None:
+        self.check = check
+        self.values = values
+
+    def __call__(self, text: str, where: str, *, keep: tuple[str, ...] = ()) -> str:
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name in keep:
+                return match.group(0)
+            if name not in self.values:
+                self.check.add(f"{where}: unknown placeholder {{{name}}}")
+                return match.group(0)
+            return self.values[name]
+
+        return PLACEHOLDER.sub(replace, text)
+
+
+def _package(
+    check: _Checker, raw: dict[str, Any], overlay: dict[str, Any], expand: _Expander
+) -> PackageConfig:
+    table = check.keys(raw.get("package", {}), PACKAGE_KEYS, "[package]")
+    apply = overlay.get("apply", table.get("apply", False))
+    if not isinstance(apply, bool):
+        check.add("apply must be true or false")
+        apply = False
+    state = table.get("state_dir", "auto")
+    if not isinstance(state, str):
+        check.add("[package] state_dir must be a string")
+        state = "auto"
+    if state == "auto":
+        state_dir = Path(platformdirs.user_state_dir("host-hygiene", appauthor=False))
+    else:
+        state_dir = Path(expand(state, "[package] state_dir")).expanduser()
+    budget = table.get("event_budget_seconds", 60)
+    if not _number(budget) or budget <= 0:
+        check.add("[package] event_budget_seconds must be a positive number")
+        budget = 60
+    lists = {}
+    limit = table.get("manifest_limit", DEFAULT_MANIFEST_LIMIT)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        check.add("[package] manifest_limit must be a positive integer")
+        limit = DEFAULT_MANIFEST_LIMIT
+    for key in (
+        "delete_veto",
+        "pre_run",
+        "signal_broker",
+        "signal_keep_exe",
+    ):
+        value = table.get(key, [])
+        if not _strings(value):
+            check.add(f"[package] {key} must be a list of strings")
+            value = []
+        lists[key] = tuple(expand(v, f"[package] {key}") for v in value)
+    scheduler = table.get("scheduler", "native")
+    if scheduler == "hook":
+        check.add(
+            '[package] scheduler = "hook" is selected only by a profile overlay with a reason'
+        )
+    reason = ""
+    if "scheduler" in overlay:
+        scheduler = overlay["scheduler"]
+        reason = overlay.get("reason", "")
+        if scheduler == "hook" and (not isinstance(reason, str) or not reason.strip()):
+            check.add('a profile that sets scheduler = "hook" must give a non-empty reason')
+    if scheduler not in SCHEDULERS:
+        check.add(f"scheduler must be one of {', '.join(SCHEDULERS)}")
+        scheduler = "native"
+    return PackageConfig(
+        apply=apply,
+        state_dir=state_dir,
+        event_budget_seconds=float(budget),
+        delete_veto=lists["delete_veto"],
+        scheduler=scheduler,
+        scheduler_reason=reason if isinstance(reason, str) else "",
+        pre_run=lists["pre_run"],
+        signal_broker=lists["signal_broker"],
+        signal_keep_exe=lists["signal_keep_exe"],
+        manifest_limit=limit,
+        residency_unreadable_allow=_allow_entries(
+            table.get("residency_unreadable_allow", []),
+            check,
+            overlay.get("platform") or current_platform(),
+        ),
+    )
+
+
+def _locations(
+    check: _Checker, raw: object, where: str, allowed: set[str], expand: _Expander
+) -> list[Location]:
+    found = []
+    seen = set()
+    for item in check.tables(raw, where):
+        check.keys(item, allowed, f"{where} {item.get('name', '?')!r}")
+        name, path = item.get("name"), item.get("path")
+        if not isinstance(name, str) or NAME.fullmatch(name) is None:
+            check.add(f"{where}: name must match {NAME.pattern}")
+            continue
+        if name in seen:
+            check.add(f"{where}: duplicate name {name!r}")
+        seen.add(name)
+        if not isinstance(path, str):
+            check.add(f"{where} {name!r}: path must be a string")
+            continue
+        resolved = Path(expand(path, f"{where} {name!r}")).expanduser()
+        if not resolved.is_absolute():
+            check.add(f"{where} {name!r}: path must be absolute after expansion")
+            continue
+        found.append(Location(name, resolved))
+    return found
+
+
+def _pressure(check: _Checker, raw: object) -> Pressure:
+    table = check.keys(raw if raw is not None else {}, PRESSURE_KEYS, "[pressure]")
+    values = {}
+    for key in PRESSURE_KEYS:
+        if key in table:
+            if not _number(table[key]):
+                check.add(f"[pressure] {key} must be a number")
+                continue
+            values[key] = float(table[key])
+    pressure = Pressure(**values)
+    try:
+        _ = pressure.band
+    except ValueError as error:
+        check.add(f"[pressure] {error}")
+        return Pressure()
+    return pressure
+
+
+def _seconds(check: _Checker, raw: dict, key: str, default: float, where: str, *, zero: bool):
+    value = raw.get(key, default)
+    if not _number(value) or value < 0 or (value == 0 and not zero):
+        check.add(f"{where}: {key} must be a {'non-negative' if zero else 'positive'} number")
+        return default
+    return float(value)
+
+
+def _class(
+    check: _Checker,
+    raw: dict[str, Any],
+    roots: set[str],
+    volumes: set[str],
+    expand: _Expander,
+) -> ClassConfig | None:
+    name, kind = raw.get("name"), raw.get("kind")
+    where = f"[[class]] {name!r}"
+    if not isinstance(name, str) or NAME.fullmatch(name) is None:
+        check.add(f"[[class]]: name must match {NAME.pattern}")
+        return None
+    if kind not in KINDS:
+        check.add(f"{where}: kind must be one of {', '.join(KINDS)}")
+        return None
+    check.keys(raw, CLASS_KEYS[kind], where)
+    apply = raw.get("apply")
+    if apply is not None and not isinstance(apply, bool):
+        check.add(f"{where}: apply must be true or false")
+        apply = None
+    values: dict[str, Any] = {"name": name, "kind": kind, "apply": apply}
+    if kind in PATH_KINDS:
+        named = raw.get("roots")
+        if not _strings(named) or not named:
+            check.add(f"{where}: roots must list at least one [[root]] name")
+            named = []
+        for root in named:
+            if root not in roots:
+                check.add(f"{where}: root {root!r} names no [[root]]")
+        values["roots"] = tuple(named)
+    if kind in ("owner-root", "owner-process"):
+        values["grace_seconds"] = _seconds(check, raw, "grace_seconds", 60.0, where, zero=True)
+    if kind == "owner-process":
+        values["term_seconds"] = _seconds(check, raw, "term_seconds", 10.0, where, zero=False)
+    if kind == "age-residue":
+        for key in ("match", "exclude"):
+            value = raw.get(key, [])
+            if not _strings(value):
+                check.add(f"{where}: {key} must be a list of glob strings")
+                value = []
+            values[key] = tuple(value)
+        if not values["match"]:
+            check.add(f"{where}: match must list at least one glob")
+        require = raw.get("require", [])
+        if not _strings(require) or not require:
+            check.add(f"{where}: an age-residue class needs at least one require entry")
+            require = []
+        for entry in require:
+            if entry not in REQUIREMENTS:
+                check.add(f"{where}: require entry {entry!r} is not one of {REQUIREMENTS}")
+        values["require"] = tuple(require)
+        age = raw.get("min_age_seconds", DEFAULT_MIN_AGE_SECONDS)
+        if not _number(age) or age < MIN_AGE_FLOOR_SECONDS:
+            check.add(f"{where}: min_age_seconds must be at least {MIN_AGE_FLOOR_SECONDS}")
+            age = DEFAULT_MIN_AGE_SECONDS
+        values["min_age_seconds"] = float(age)
+    if kind in COMMAND_KINDS:
+        run = raw.get("run")
+        if not _strings(run) or not run:
+            check.add(f"{where}: run must be a non-empty argv list")
+            run = []
+        keep = RUNTIME_PLACEHOLDERS if kind == "tool-command" else ()
+        values["run"] = tuple(expand(v, where, keep=keep) for v in run)
+        if kind == "tool-command":
+            volume = raw.get("volume")
+            uses = {n for v in values["run"] for n in PLACEHOLDER.findall(v)}
+            if volume is None and uses & set(RUNTIME_PLACEHOLDERS):
+                check.add(f"{where}: run uses {{volume}} or {{shortfall_bytes}} with no volume key")
+            elif volume is not None and volume not in volumes:
+                check.add(f"{where}: volume {volume!r} names no [[volume]]")
+            values["volume"] = volume if isinstance(volume, str) else None
+        values["timeout_seconds"] = _seconds(
+            check, raw, "timeout_seconds", 600.0, where, zero=False
+        )
+    return ClassConfig(**values)
+
+
+def _pass(check: _Checker, raw: dict[str, Any], classes: list[str]) -> PassConfig | None:
+    name = raw.get("name")
+    where = f"[[pass]] {name!r}"
+    check.keys(raw, PASS_KEYS, where)
+    if not isinstance(name, str) or NAME.fullmatch(name) is None:
+        check.add(f"[[pass]]: name must match {NAME.pattern}")
+        return None
+    named = raw.get("classes")
+    if not _strings(named) or not named:
+        check.add(f"{where}: classes must list class names or '*'")
+        named = []
+    expanded: list[str] = []
+    for item in named:
+        if item == "*":
+            expanded.extend(c for c in classes if c not in expanded)
+        elif item not in classes:
+            check.add(f"{where}: names unknown class {item!r}")
+        elif item not in expanded:
+            expanded.append(item)
+    every = _seconds(check, raw, "every_seconds", 300.0, where, zero=False)
+    events = raw.get("on", [])
+    if not _strings(events) or not all(EVENT.fullmatch(e) for e in events):
+        check.add(f"{where}: on must list event kind names")
+        events = []
+    budget = _seconds(check, raw, "time_budget_seconds", 300.0, where, zero=False)
+    return PassConfig(name, tuple(expanded), every, tuple(events), budget)
+
+
+def parse(document: dict[str, Any], *, source: Path | None, profile: str | None) -> Config:
+    check = _Checker()
+    check.keys(document, TOP_KEYS, "config")
+    profiles = document.get("profile", {})
+    if not isinstance(profiles, dict):
+        check.add("[profile] must be a table of profiles")
+        profiles = {}
+    for name, table in profiles.items():
+        if isinstance(table, dict):
+            platform = table.get("platform")
+            if platform not in PLATFORMS:
+                check.add(f"[profile.{name}] platform must be one of {', '.join(PLATFORMS)}")
+    overlay: dict[str, Any] = {}
+    if profile is not None:
+        document, overlay = _merge_overlay(check, document, profile)
+    variables = document.get("vars", {})
+    if not isinstance(variables, dict) or not all(isinstance(v, str) for v in variables.values()):
+        check.add("[vars] must map names to strings")
+        variables = {}
+    values = {"tmp": tempfile.gettempdir(), "home": str(Path.home())}
+    values.update({k: v for k, v in variables.items() if k not in ("tmp", "home", "state")})
+    expand = _Expander(check, values)
+    package = _package(check, document, overlay, expand)
+    values["state"] = str(package.state_dir)
+    volumes = _locations(check, document.get("volume"), "[[volume]]", VOLUME_KEYS, expand)
+    roots = _locations(check, document.get("root"), "[[root]]", ROOT_KEYS, expand)
+    root_names = {item.name for item in roots}
+    pressure = _pressure(check, document.get("pressure"))
+    classes: dict[str, ClassConfig] = {}
+    for raw in check.tables(document.get("class"), "[[class]]"):
+        klass = _class(check, raw, root_names, {v.name for v in volumes}, expand)
+        if klass is None:
+            continue
+        if klass.name in classes:
+            check.add(f"[[class]]: duplicate name {klass.name!r}")
+        classes[klass.name] = klass
+    passes: dict[str, PassConfig] = {}
+    for raw in check.tables(document.get("pass"), "[[pass]]"):
+        item = _pass(check, raw, list(classes))
+        if item is None:
+            continue
+        if item.name in passes:
+            check.add(f"[[pass]]: duplicate name {item.name!r}")
+        passes[item.name] = item
+    if check.problems:
+        raise ConfigError(check.problems)
+    return Config(
+        source=source,
+        package=package,
+        volumes=tuple(volumes),
+        pressure=pressure,
+        roots={item.name: item for item in roots},
+        classes=classes,
+        passes=passes,
+        profile=profile,
+        platform=overlay.get("platform") if overlay else None,
+        vars=dict(variables),
+    )
+
+
+def load(path: Path | str | None = None, *, profile: str | None = None) -> Config:
+    source = Path(path) if path is not None else default_path()
+    try:
+        document = tomllib.loads(source.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ConfigError([f"cannot read {source}: {type(error).__name__}"]) from None
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError([f"{source}: invalid TOML: {error}"]) from None
+    return parse(document, source=source, profile=profile)

@@ -1,2 +1,246 @@
 # host-hygiene
-Cross-platform host hygiene: proof-gated cleanup of temp, scratch, test and cache residue, scheduled and event-triggered on Linux, macOS and Windows.
+
+Cross-platform host hygiene: proof-gated cleanup of temp, scratch, test and cache residue,
+scheduled and event-triggered on Linux, macOS and Windows.
+
+host-hygiene removes a path only after proving nothing still owns it, and ends a process only
+after proving it is a leftover of an owner that has exited. When a proof cannot be read, the
+answer is "unknown" and the path or process is kept.
+
+## Install
+
+host-hygiene needs Python 3.11 or newer and is installed with [uv](https://docs.astral.sh/uv/):
+
+From a checkout, as a tool on your PATH:
+
+```sh
+uv tool install .
+host-hygiene --version
+```
+
+Or inside the project environment:
+
+```sh
+uv sync
+uv run host-hygiene --version
+```
+
+Its only runtime dependencies are `psutil` and `platformdirs`.
+
+## First run
+
+```sh
+host-hygiene config check --config examples/host-hygiene.toml
+host-hygiene run --pass fast --dry-run --config examples/host-hygiene.toml
+```
+
+`config check` prints the effective config and exits 0, or lists every problem and exits 2.
+A dry run prints the plan (`would_remove`, and the reason each kept path was kept) and changes
+nothing. The template ships with `apply = false`, so even a real run only plans until you turn
+`apply` on.
+
+Without `--config`, the config is read from `HOST_HYGIENE_CONFIG`, else from the platform's
+user config directory (`host-hygiene.toml` under `platformdirs.user_config_dir`).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `run --pass NAME [--dry-run]` | Run one pass now. |
+| `event KIND [--pid N] [--path P]` | Record an event and run the passes whose `on` lists it. An unknown kind, or a malformed pid or path, exits 2 and runs nothing. |
+| `scratch-root --label L [--owner-pid N] [--root DIR] [--broker-ref-file F]` | Create an owner root (a scratch dir tagged with its owner's pid and start token) and print its path. |
+| `schedule render\|install\|remove\|status\|kick [--pass P] [--platform OS] [--fallback cron,hook]` | Manage the scheduled passes. |
+| `status [--json]` | Report each pass as fresh, stale, never, failing or unknown; exits 1 when any pass is unhealthy. |
+| `measure PATH [--json]` | Print the disk reading the policy uses for a path. |
+| `config check` | Validate a config and print its effective form. |
+
+Every command takes `--config PATH` and `--profile NAME`.
+
+## Config schema
+
+The config is TOML. Paths may use `{tmp}` (the platform temp dir), `{home}`, `{state}` (the
+state dir) and any name defined in a `[vars]` table.
+
+```toml
+[package]
+apply = false               # false: plan only, never delete or signal
+state_dir = "auto"          # history, cursors, the event queue, the scheduler record
+event_budget_seconds = 60   # wall time one event may spend; later passes are deferred
+delete_veto = []            # argv run with candidate paths on stdin; a printed path is kept
+scheduler = "native"        # native; hook only inside a profile, with a reason
+pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail
+signal_broker = []          # macOS: argv that receives one signal request as JSON on stdin
+signal_keep_exe = []        # executables that are never signalled
+manifest_limit = 50000      # descendants bound at proof time; over it the proof is unknown
+residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
+
+[[volume]]                  # a filesystem to measure for pressure
+name = "tmp"
+path = "{tmp}"
+
+[pressure]                  # percent used, per volume
+warn_pct = 80
+act_pct = 90
+critical_pct = 95
+exit_margin_pct = 5
+time_to_full_minutes = 120
+
+[[root]]                    # a directory classes may clean inside
+name = "tmp"
+path = "{tmp}"
+
+[[class]]                   # what to clean, and the proofs that must hold
+name = "session-scratch"
+kind = "owner-root"         # owner-root | owner-process | age-residue | tool-command | command
+roots = ["tmp"]
+grace_seconds = 60
+
+[[pass]]                    # when to run a list of classes
+name = "fast"
+classes = ["session-scratch"]
+every_seconds = 300
+on = ["session-end", "pressure"]
+time_budget_seconds = 300   # when it runs out the rest is deferred and resumed next run
+
+[profile.example-host]      # an overlay selected with --profile
+platform = "linux"          # linux | macos | windows
+remove_classes = []
+remove_passes = []
+```
+
+Class kinds:
+
+- `owner-root` removes a root created by `scratch-root` (or the pytest plugin) once its owner is
+  dead for `grace_seconds`, nothing is resident in it, no file in it is locked, and every
+  process was visible.
+- `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
+  runs as the same user, started after the owner (compared by start token), is still in the
+  owner's session, and its `TMPDIR` (`TEMP` or `TMP` on Windows) equals the owner root. A
+  process without that marker is never signalled, and while it is resident in the root,
+  residency alone keeps the root. One pid is signalled at a time; there is no group signal.
+- `age-residue` removes entries matching `match` (and not `exclude`) older than
+  `min_age_seconds` (at least 600). It must list its proofs in `require`, from `not-resident`,
+  `no-flock` and `visible`.
+- `tool-command` runs a tool's own cleanup command. `run` may use `{volume}` (the path of the
+  `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
+  `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
+  an unknown reading it records `skipped-unknown-reading` and why. `config check` refuses
+  `{shortfall_bytes}` without a `volume` key.
+- `command` runs an external cleaner that prints a JSON result:
+  `{"reclaimed": N, "bytes_freed": N, "refused": N, "errors": []}`.
+
+A profile overlay may add or retune classes and passes, but may not change a class's `kind` or
+`require`.
+
+## Schedulers
+
+| Backend | Platform | How passes run |
+|---|---|---|
+| systemd user timers | Linux | one timer per pass |
+| launchd agents | macOS | one LaunchAgent per pass |
+| Task Scheduler | Windows | one task per pass |
+| cron | Linux, macOS | one crontab line per pass |
+| hook | any | no OS unit; each `event` also runs every overdue pass |
+
+`schedule install` uses the native backend for the platform. When it is unavailable,
+`--fallback cron,hook` tries each in order and prints `state=fallback-cron` or
+`state=fallback-hook`. Windows skips `cron`. A hook backend reached this way is degraded:
+nothing runs between events, so `status` reports `degraded-no-schedule` and exits 1.
+
+A host that may not register scheduled units can select the hook backend on purpose with a
+profile overlay, `scheduler = "hook"` plus a `reason`; that host is not reported degraded, and
+no fallback is tried. `status --json` names the backend in use.
+
+`status` exits 1 when a pass is stale (no success in twice its interval), failing (three
+failures in a row), never run more than twice its interval after install, or unknown. A corrupt
+history or state file reads as unknown, is named in `problems`, and is left in place.
+`status --json` also lists each root's quarantine leftovers (entries and bytes), which a
+refused or interrupted delete leaves behind for you to inspect.
+
+Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-removed`,
+`install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
+pass's `on` list; `host-hygiene event <kind>` then runs that pass.
+
+## Safety contract
+
+- Only `delete.py` removes files and only `process.py` signals processes; a test parses every
+  other module to keep it that way. Nothing selects a process by name or pattern.
+- Every proof answers proved, refused or unknown. Unknown never deletes.
+- A candidate is bound at proof time: its `(st_dev, st_ino)`, its parent's, and a manifest of
+  every descendant's identity. The delete runs relative to held directory fds: the candidate is
+  renamed into a quarantine dir inside its root, its identity is checked, the proofs are run
+  again, and each descendant is renamed into a fresh 0700 isolation dir, compared with the
+  manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
+  the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
+- A delete never crosses a mount boundary or follows a symlink out of its root.
+- The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
+  user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
+- An owner record with no session id on POSIX refuses its leftover processes with
+  `owner-sid-unknown`.
+- A blind run (some process unreadable) keeps every candidate that needs `visible`.
+- `apply = false` plans only. A dry run changes nothing.
+- `pre_run` exiting 75 holds the pass with nothing deleted; a pass started by pressure skips it.
+
+## Unreadable processes and the allow list
+
+Residency reads every same-user process's cwd and open files. A process that exits mid-read is
+gone and is skipped. A process that denies the read might hold a file in the root, so the
+answer is unknown and the root is kept with `residency/unreadable-same-user-process`; the
+record names the pid and the process name.
+
+`[package] residency_unreadable_allow` lets you declare that a specific unreadable process
+holds no file in a reap root. Each entry is such a declared trust. The default is empty, and an
+entry takes one of two forms:
+
+```toml
+residency_unreadable_allow = [
+  { exe = "/usr/sbin/example-daemon" },
+  { name = "sshd", root_parent = "sshd" },
+]
+```
+
+- `exe` matches when the process's executable resolves to exactly that path, and the path is
+  owned by root and not writable by the running user. An unreadable executable never matches.
+- `name` with `root_parent` matches when the process has that name and its parent (never pid
+  1) runs as root, has the `root_parent` name, and started before the process, read from the
+  same process table. This form exists because a non-dumpable process hides its executable
+  too.
+
+A bare name, a `name` without `root_parent`, or any other key fails `config check`. Both forms
+are POSIX only; on Windows the allow list must be empty, because file ownership and write access
+cannot be checked reliably with the standard library there. The allow list never applies to
+`owner-process` signalling: a process whose environment cannot be read is always kept.
+
+Threat model: the proofs guard against accidental loss, not against a hostile process. A
+same-user process can already delete the user's files. Faking the `root_parent` form needs a
+root-owned parent, which takes a privilege escalation, and that is outside the model.
+
+## Platform notes
+
+- Linux: a same-user process that is not dumpable (sshd's privilege-separated children, some
+  setuid helpers) has unreadable open files, cwd and exe, so it keeps every root until an allow
+  entry covers it (see below). Processes are signalled through a pidfd, so a recycled pid is
+  never hit.
+- Windows: there is no flock. The lock proof opens each file with an exclusive sharing mode; a
+  file another process holds open fails that open and reads as locked. `msvcrt.locking` is a
+  byte-range lock, not a flock, and is not used. Residency uses the Restart Manager. Deletes go
+  by handle: the entry is opened with `DELETE`, its identity compared, a read-only bit cleared
+  through that handle, and the delete disposition set on the same handle. A sharing violation
+  on the open is retried once, then the candidate is refused with `sharing-violation`. Processes are ended with `OpenProcess` and `TerminateProcess` after
+  the start time on the handle is compared.
+- macOS: there is no race-free process handle, so the package never signals a process itself.
+  It signals only through `signal_broker`, and only for an owner whose record carries a
+  `broker_ref` (written by `scratch-root --broker-ref-file`). The broker receives
+  `{"pid", "start_token", "owner"}` as JSON on stdin; the package revalidates the root's
+  identity just before the call. Without a broker the candidate is refused
+  `legacy-unbrokered`. Residency may read unknown for processes macOS will not describe.
+
+## pytest plugin
+
+Installing the package registers a pytest plugin. Each pytest session places its `basetemp` in
+an owner root owned by that pytest process, so a `fast` pass reaps it once the run has exited.
+Disable it with `-p no:host_hygiene`.
+
+## License
+
+Apache-2.0.

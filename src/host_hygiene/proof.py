@@ -1,0 +1,772 @@
+"""Proof verdicts, run visibility, residency of processes in a tree and the flock probe."""
+
+from __future__ import annotations
+
+import errno
+import os
+import re
+import stat
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
+import psutil
+
+REASON_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,79}")
+VISIBILITY_STAGE = "visibility"
+IDENTITY_UID_MAP = ("0", "0", "4294967295")
+DEFAULT_MAX_BLIND_RATIO = 0.05
+RESIDENCY_FILE_LIMIT = 2000
+FLOCK_FILE_LIMIT = 10000
+_VANISHED = frozenset({errno.ENOENT, errno.ESRCH})
+_DENIED = frozenset({errno.EACCES, errno.EPERM})
+
+Residency = Literal["none", "resident", "unknown"]
+FlockState = Literal["none", "held", "unknown"]
+
+
+class SharingViolation(PermissionError):
+    pass
+
+
+class Verdict(Enum):
+    PROVED = "proved"
+    REFUSED = "refused"
+    BLIND = "blind"
+    ERROR = "error"
+
+
+def token(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:+-]+", "-", str(value)).strip("-")[:80]
+    return cleaned if REASON_PATTERN.fullmatch(cleaned or "") else "unspecified"
+
+
+@dataclass(frozen=True)
+class ProofResult:
+    verdict: Verdict
+    stage: str
+    reason: str
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.verdict, Verdict):
+            raise ValueError("verdict must be a Verdict")
+        for value, what in ((self.stage, "stage"), (self.reason, "reason")):
+            if not isinstance(value, str) or REASON_PATTERN.fullmatch(value) is None:
+                raise ValueError(f"{what} must be a bounded token, got {value!r:.40}")
+
+    @property
+    def proved(self) -> bool:
+        return self.verdict is Verdict.PROVED
+
+    def as_json(self) -> dict[str, str]:
+        value = {"verdict": self.verdict.value, "stage": self.stage, "reason": self.reason}
+        if self.detail:
+            value["detail"] = self.detail
+        return value
+
+
+PROVED = ProofResult(Verdict.PROVED, "proof", "all-checks-held")
+
+
+def refused(stage: str, reason: str) -> ProofResult:
+    return ProofResult(Verdict.REFUSED, stage, token(reason))
+
+
+Identity = tuple[int, int]
+DEFAULT_MANIFEST_LIMIT = 50000
+
+
+def identity_of(info: os.stat_result) -> Identity:
+    return (info.st_dev, info.st_ino)
+
+
+def path_identity(path: str | os.PathLike[str]) -> Identity:
+    if sys.platform == "win32":
+        return _windows_identity(os.fspath(path))
+    return identity_of(os.lstat(path))
+
+
+@dataclass(frozen=True)
+class Candidate:
+    path: Path
+    root: Path
+    klass: str
+    identity: Identity | None = None
+    parent_identity: Identity | None = None
+    manifest: frozenset[Identity] | None = None
+
+    def __post_init__(self) -> None:
+        path = Path(os.path.abspath(self.path))
+        root = Path(os.path.abspath(self.root))
+        if path == root or not path.is_relative_to(root):
+            raise ValueError("a candidate must sit inside its configured root")
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "root", root)
+
+    @property
+    def bound(self) -> bool:
+        return (
+            self.identity is not None
+            and self.parent_identity is not None
+            and self.manifest is not None
+        )
+
+
+def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candidate | None:
+    try:
+        info = os.lstat(candidate.path)
+        own = path_identity(candidate.path)
+        parent = path_identity(candidate.path.parent)
+    except OSError:
+        return None
+    manifest = {own}
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        stack = [str(candidate.path)]
+        while stack:
+            try:
+                entries = list(os.scandir(stack.pop()))
+            except OSError:
+                return None
+            for entry in entries:
+                try:
+                    entry_info = os.lstat(entry.path)
+                    manifest.add(path_identity(entry.path))
+                except OSError:
+                    return None
+                if len(manifest) > limit:
+                    return None
+                if stat.S_ISDIR(entry_info.st_mode) and not stat.S_ISLNK(entry_info.st_mode):
+                    stack.append(entry.path)
+    return Candidate(
+        candidate.path,
+        candidate.root,
+        candidate.klass,
+        own,
+        parent,
+        frozenset(manifest),
+    )
+
+
+@dataclass(frozen=True)
+class Outcome:
+    target: str
+    proof: ProofResult
+    action: Literal["removed", "planned", "kept", "terminated", "killed", "error"]
+    inodes: int = 0
+    bytes_freed: int = 0
+
+    @property
+    def reclaimed(self) -> bool:
+        return self.action in ("removed", "terminated", "killed")
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "target": self.target,
+            "action": self.action,
+            **self.proof.as_json(),
+            "inodes": self.inodes,
+            "bytes_freed": self.bytes_freed,
+        }
+
+
+@dataclass(frozen=True)
+class Visibility:
+    state: Literal["visible", "blind"]
+    reason: str
+    readable: int
+    blind: int
+
+    @property
+    def is_blind(self) -> bool:
+        return self.state == "blind"
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "reason": self.reason,
+            "readable": self.readable,
+            "blind": self.blind,
+        }
+
+
+def under_visibility(proof: ProofResult, seen: Visibility) -> ProofResult:
+    if not seen.is_blind:
+        return proof
+    return ProofResult(Verdict.BLIND, VISIBILITY_STAGE, token(seen.reason or "blind"))
+
+
+def _verdict(readable: int, blind: int, max_blind_ratio: float) -> Visibility:
+    seen = readable + blind
+    if seen == 0:
+        return Visibility("blind", "proc-unreadable", readable, blind)
+    if blind / seen > max_blind_ratio:
+        return Visibility("blind", "blind-pid-ratio", readable, blind)
+    return Visibility("visible", "", readable, blind)
+
+
+def scan_visibility(
+    *, proc_root: Path = Path("/proc"), max_blind_ratio: float = DEFAULT_MAX_BLIND_RATIO
+) -> Visibility:
+    if sys.platform.startswith("linux"):
+        return _scan_linux(proc_root, max_blind_ratio)
+    return _scan_psutil(max_blind_ratio)
+
+
+def visibility() -> Literal["visible", "blind"]:
+    return scan_visibility().state
+
+
+def _status_fields(process: Path) -> tuple[dict[str, str] | None, str]:
+    try:
+        text = (process / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        return None, "vanished" if error.errno in _VANISHED else "unreadable"
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key] = value.strip()
+    return fields, "ok"
+
+
+def _real_uid(fields: dict[str, str]) -> int | None:
+    try:
+        return int(fields["Uid"].split()[0])
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
+def _cap_eff(fields: dict[str, str] | None) -> int | None:
+    if fields is None:
+        return None
+    try:
+        return int(fields["CapEff"], 16)
+    except (KeyError, ValueError):
+        return None
+
+
+def _linux_pid(process: Path, caller: int, caller_caps: int | None) -> str | None:
+    fields, status = _status_fields(process)
+    if status == "vanished":
+        return None
+    if fields is None or _real_uid(fields) is None:
+        return "blind"
+    if _real_uid(fields) != caller:
+        return None
+    try:
+        os.readlink(process / "cwd")
+    except OSError as error:
+        if error.errno in _VANISHED:
+            return None
+        if error.errno in _DENIED:
+            try:
+                if (process / "fd").stat().st_uid != caller:
+                    return None
+            except OSError:
+                pass
+            caps = _cap_eff(fields)
+            if caller_caps is not None and caps is not None and caps & ~caller_caps:
+                return None
+        return "blind"
+    return "readable"
+
+
+def _scan_linux(proc_root: Path, max_blind_ratio: float) -> Visibility:
+    try:
+        mapping = (proc_root / "self" / "uid_map").read_text(encoding="utf-8").split()
+        names = [entry.name for entry in os.scandir(proc_root) if entry.name.isdigit()]
+    except OSError:
+        return Visibility("blind", "proc-unreadable", 0, 0)
+    caller = os.getuid()
+    caller_caps = _cap_eff(_status_fields(proc_root / "self")[0])
+    seen = [_linux_pid(proc_root / name, caller, caller_caps) for name in names]
+    readable, blind = seen.count("readable"), seen.count("blind")
+    if tuple(mapping) != IDENTITY_UID_MAP:
+        return Visibility("blind", "child-user-namespace", readable, blind)
+    return _verdict(readable, blind, max_blind_ratio)
+
+
+def _scan_psutil(max_blind_ratio: float) -> Visibility:
+    try:
+        me = psutil.Process().username()
+        processes = list(psutil.process_iter())
+    except psutil.Error:
+        return Visibility("blind", "proc-unreadable", 0, 0)
+    readable = blind = 0
+    for process in processes:
+        try:
+            if process.username() != me:
+                continue
+        except psutil.Error:
+            continue
+        try:
+            process.create_time()
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error:
+            blind += 1
+            continue
+        readable += 1
+    return _verdict(readable, blind, max_blind_ratio)
+
+
+def _inside(path: str, root: str) -> bool:
+    if not path:
+        return False
+    if sys.platform == "win32":
+        path, root = os.path.normcase(path), os.path.normcase(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _real(path: Path) -> str:
+    return os.path.realpath(path)
+
+
+@dataclass(frozen=True)
+class ResidencyResult:
+    state: Residency
+    pids: tuple[int, ...] = ()
+    reason: str = ""
+    unreadable: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass
+class _ProcessView:
+    pid: int
+    paths: list[str] = field(default_factory=list)
+
+
+def _same_user(process: psutil.Process, me: object) -> bool | None:
+    try:
+        if sys.platform == "win32":
+            return process.username() == me
+        return process.uids().real == me
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return None
+
+
+def _maps_linux(pid: int) -> list[str]:
+    paths = []
+    with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            parts = line.split(maxsplit=5)
+            if len(parts) == 6 and parts[5].startswith("/"):
+                paths.append(parts[5].rstrip("\n").removesuffix(" (deleted)"))
+    return paths
+
+
+def _view(process: psutil.Process) -> _ProcessView:
+    view = _ProcessView(process.pid)
+    view.paths.append(process.cwd())
+    if sys.platform == "win32":
+        return view
+    view.paths.extend(item.path for item in process.open_files())
+    if sys.platform.startswith("linux"):
+        try:
+            view.paths.extend(_maps_linux(process.pid))
+        except FileNotFoundError as error:
+            raise psutil.NoSuchProcess(process.pid) from error
+        except PermissionError as error:
+            raise psutil.AccessDenied(process.pid) from error
+    return view
+
+
+@dataclass(frozen=True)
+class AllowEntry:
+    exe: str = ""
+    name: str = ""
+    root_parent: str = ""
+
+
+def _root_owned_unwritable(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    if info.st_uid != 0 or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP and info.st_gid in {os.getgid(), *os.getgroups()}:
+        return False
+    return not os.access(path, os.W_OK)
+
+
+def _exe_matches(process: psutil.Process, path: str) -> bool:
+    try:
+        exe = process.exe()
+    except psutil.Error:
+        return False
+    if not exe or os.path.realpath(exe) != os.path.normpath(path):
+        return False
+    return _root_owned_unwritable(path)
+
+
+def _parent_matches(
+    process: psutil.Process, entry: AllowEntry, table: dict[int, psutil.Process]
+) -> bool:
+    try:
+        if process.name() != entry.name:
+            return False
+        parent_pid = process.ppid()
+        started = process.create_time()
+    except psutil.Error:
+        return False
+    parent = table.get(parent_pid)
+    if parent_pid in (0, 1) or parent is None:
+        return False
+    try:
+        return (
+            parent.uids().real == 0
+            and parent.name() == entry.root_parent
+            and parent.create_time() < started
+        )
+    except psutil.Error:
+        return False
+
+
+def _allowed(
+    process: psutil.Process, allow: tuple[AllowEntry, ...], table: dict[int, psutil.Process]
+) -> bool:
+    for entry in allow:
+        if entry.exe and _exe_matches(process, entry.exe):
+            return True
+        if entry.name and entry.root_parent and _parent_matches(process, entry, table):
+            return True
+    return False
+
+
+def _label(process: psutil.Process) -> str:
+    try:
+        return process.name()
+    except psutil.Error:
+        return ""
+
+
+PROCESS_SOURCE: Callable[[], Iterable[psutil.Process]] = psutil.process_iter
+
+
+@dataclass(frozen=True)
+class ResidencySnapshot:
+    views: tuple[_ProcessView, ...]
+    unreadable: tuple[tuple[int, str], ...]
+
+    @classmethod
+    def take(cls, *, allow: Iterable[AllowEntry] = ()) -> ResidencySnapshot:
+        allowed = tuple(allow)
+        own = os.getpid()
+        me: object = psutil.Process().username() if sys.platform == "win32" else os.getuid()
+        views, unreadable = [], []
+        table = {process.pid: process for process in PROCESS_SOURCE()}
+        for process in table.values():
+            if process.pid == own:
+                continue
+            same = _same_user(process, me)
+            if same is False:
+                continue
+            try:
+                if same is None:
+                    raise psutil.AccessDenied(process.pid)
+                views.append(_view(process))
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.Error:
+                if not _allowed(process, allowed, table):
+                    unreadable.append((process.pid, _label(process)))
+        return cls(tuple(views), tuple(unreadable))
+
+    def residents(self, path: Path) -> ResidencyResult:
+        root = _real(path)
+        pids = tuple(view.pid for view in self.views if any(_inside(p, root) for p in view.paths))
+        if sys.platform == "win32":
+            held = _restart_manager_holders(path)
+            if held is None:
+                return ResidencyResult("unknown", pids, "restart-manager-unknown")
+            pids = tuple(sorted(set(pids) | set(held)))
+        if pids:
+            return ResidencyResult("resident", pids, "process-in-tree")
+        if self.unreadable:
+            return ResidencyResult("unknown", (), "unreadable-same-user-process", self.unreadable)
+        return ResidencyResult("none")
+
+
+def residents(path: Path) -> ResidencyResult:
+    return ResidencySnapshot.take().residents(path)
+
+
+def resident(path: Path) -> Residency:
+    return residents(path).state
+
+
+def tree_files(path: Path, limit: int) -> list[Path] | None:
+    found: list[Path] = []
+    stack = [Path(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    found.append(Path(entry.path))
+            except OSError:
+                return None
+            if len(found) > limit:
+                return None
+    return found
+
+
+def flock_state(path: Path) -> FlockState:
+    files = tree_files(path, FLOCK_FILE_LIMIT)
+    if files is None:
+        return "unknown"
+    if sys.platform == "win32":
+        return _windows_exclusive_open_state(files)
+    import fcntl
+
+    for file in files:
+        try:
+            descriptor = os.open(file, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "unknown"
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                continue
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "held"
+            except OSError:
+                return "unknown"
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+    return "none"
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _ERROR_SHARING_VIOLATION = 32
+    _ERROR_MORE_DATA = 234
+    _ERROR_FILE_NOT_FOUND = (2, 3)
+    _GENERIC_READ = 0x80000000
+    _OPEN_EXISTING = 3
+    _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    _INVALID_HANDLE = ctypes.c_void_p(-1).value
+    _CCH_RM_SESSION_KEY = 32
+    _CCH_RM_MAX_APP_NAME = 255
+    _CCH_RM_MAX_SVC_NAME = 63
+    _RM_LIST_ATTEMPTS = 3
+
+    class _RmUniqueProcess(ctypes.Structure):
+        _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+
+    class _RmProcessInfo(ctypes.Structure):
+        _fields_ = [
+            ("Process", _RmUniqueProcess),
+            ("strAppName", wintypes.WCHAR * (_CCH_RM_MAX_APP_NAME + 1)),
+            ("strServiceShortName", wintypes.WCHAR * (_CCH_RM_MAX_SVC_NAME + 1)),
+            ("ApplicationType", ctypes.c_int),
+            ("AppStatus", wintypes.ULONG),
+            ("TSSessionId", wintypes.DWORD),
+            ("bRestartable", wintypes.BOOL),
+        ]
+
+    def _kernel32():
+        library = ctypes.WinDLL("kernel32", use_last_error=True)
+        library.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        library.CreateFileW.restype = wintypes.HANDLE
+        library.CloseHandle.argtypes = [wintypes.HANDLE]
+        return library
+
+    def _restart_manager():
+        library = ctypes.WinDLL("rstrtmgr", use_last_error=True)
+        library.RmStartSession.argtypes = [
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+        ]
+        library.RmRegisterResources.argtypes = [
+            wintypes.DWORD,
+            wintypes.UINT,
+            ctypes.POINTER(wintypes.LPCWSTR),
+            wintypes.UINT,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.c_void_p,
+        ]
+        library.RmGetList.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        library.RmEndSession.argtypes = [wintypes.DWORD]
+        return library
+
+    _DELETE = 0x00010000
+    _FILE_READ_ATTRIBUTES = 0x0080
+    _FILE_WRITE_ATTRIBUTES = 0x0100
+    _SHARE_ALL = 0x1 | 0x2 | 0x4
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    _FILE_DISPOSITION_INFO = 4
+    _FILE_DISPOSITION_INFO_EX = 21
+    _DISPOSITION_FLAGS = 0x1 | 0x2 | 0x10
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _DispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    class _DispositionInfoEx(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD)]
+
+    def _file_kernel32():
+        library = _kernel32()
+        library.GetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ByHandleFileInformation),
+        ]
+        library.SetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        return library
+
+    def _open_entry(kernel32, path: str, access: int):
+        flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
+        handle = kernel32.CreateFileW(path, access, _SHARE_ALL, None, _OPEN_EXISTING, flags, None)
+        if handle in (None, _INVALID_HANDLE):
+            code = ctypes.get_last_error()
+            if code in _ERROR_FILE_NOT_FOUND:
+                raise FileNotFoundError(errno.ENOENT, "not found", path)
+            if code == _ERROR_SHARING_VIOLATION:
+                raise SharingViolation(errno.EACCES, "sharing-violation", path)
+            raise PermissionError(errno.EACCES, f"winerror-{code}", path)
+        return handle
+
+    def _handle_identity(kernel32, handle) -> Identity:
+        info = _ByHandleFileInformation()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise PermissionError(errno.EACCES, f"winerror-{ctypes.get_last_error()}")
+        return (info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow)
+
+    def _windows_identity(path: str) -> Identity:
+        kernel32 = _file_kernel32()
+        handle = _open_entry(kernel32, path, _FILE_READ_ATTRIBUTES)
+        try:
+            return _handle_identity(kernel32, handle)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _windows_exclusive_open_state(files: list[Path]) -> FlockState:
+        kernel32 = _kernel32()
+        for file in files:
+            handle = kernel32.CreateFileW(
+                str(file),
+                _GENERIC_READ,
+                0,
+                None,
+                _OPEN_EXISTING,
+                _FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if handle in (None, _INVALID_HANDLE):
+                code = ctypes.get_last_error()
+                if code == _ERROR_SHARING_VIOLATION:
+                    return "held"
+                if code in _ERROR_FILE_NOT_FOUND:
+                    continue
+                return "unknown"
+            kernel32.CloseHandle(handle)
+        return "none"
+
+    def _restart_manager_holders(path: Path) -> tuple[int, ...] | None:
+        files = tree_files(path, RESIDENCY_FILE_LIMIT)
+        if files is None:
+            return None
+        if not files:
+            return ()
+        try:
+            manager = _restart_manager()
+        except OSError:
+            return None
+        session = wintypes.DWORD(0)
+        key = ctypes.create_unicode_buffer(_CCH_RM_SESSION_KEY + 1)
+        if manager.RmStartSession(ctypes.byref(session), 0, key) != 0:
+            return None
+        try:
+            names = (wintypes.LPCWSTR * len(files))(*[str(f) for f in files])
+            if manager.RmRegisterResources(session, len(files), names, 0, None, 0, None) != 0:
+                return None
+            count = 0
+            for _ in range(_RM_LIST_ATTEMPTS):
+                needed = wintypes.UINT(0)
+                have = wintypes.UINT(count)
+                reasons = wintypes.DWORD(0)
+                buffer = (_RmProcessInfo * max(count, 1))()
+                result = manager.RmGetList(
+                    session,
+                    ctypes.byref(needed),
+                    ctypes.byref(have),
+                    buffer,
+                    ctypes.byref(reasons),
+                )
+                if result == 0:
+                    own = os.getpid()
+                    pids = {buffer[i].Process.dwProcessId for i in range(have.value)}
+                    return tuple(sorted(pid for pid in pids if pid != own))
+                if result != _ERROR_MORE_DATA:
+                    return None
+                count = needed.value
+            return None
+        finally:
+            manager.RmEndSession(session)
+
+else:
+
+    def _windows_identity(path: str) -> Identity:
+        raise OSError(errno.ENOSYS, "Windows only")
+
+    def _windows_exclusive_open_state(files: list[Path]) -> FlockState:
+        raise OSError(errno.ENOSYS, "Windows only")
+
+    def _restart_manager_holders(path: Path) -> tuple[int, ...] | None:
+        raise OSError(errno.ENOSYS, "Windows only")

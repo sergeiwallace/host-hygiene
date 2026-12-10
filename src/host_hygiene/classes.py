@@ -1,0 +1,549 @@
+"""The generic classes: owner-root, owner-process, age-residue, tool-command and command."""
+
+from __future__ import annotations
+
+import dataclasses
+import fnmatch
+import json
+import math
+import os
+import re
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+from host_hygiene import measure, owner, process, proof, state
+from host_hygiene.config import ClassConfig, Config
+from host_hygiene.proof import (
+    PROVED,
+    Candidate,
+    Outcome,
+    ProofResult,
+    ResidencySnapshot,
+    Visibility,
+    flock_state,
+    refused,
+    tree_files,
+)
+
+RESERVED_PREFIX = ".host-hygiene"
+DEAD_SINCE_FILE = "owner-dead-since.json"
+AGE_FILE_LIMIT = 10000
+DETAIL_LIMIT = 25
+
+
+@dataclass
+class DeadSince:
+    path: Path
+    marks: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, state_dir: Path) -> DeadSince:
+        path = Path(state_dir) / DEAD_SINCE_FILE
+        value = state.read_json(path).value or {}
+        marks = {
+            k: float(v)
+            for k, v in value.items()
+            if isinstance(v, int | float) and not isinstance(v, bool)
+        }
+        return cls(path, marks)
+
+    def mark(self, record: owner.OwnerRecord, now: float) -> float:
+        key = f"{record.pid}:{record.start_token}:{record.boot_id}"
+        return self.marks.setdefault(key, now)
+
+    def save(self, keep_after: float) -> None:
+        state.write_json(self.path, {k: v for k, v in self.marks.items() if v >= keep_after})
+
+
+@dataclass
+class RunContext:
+    config: Config
+    now: float
+    visibility: Visibility
+    dry_run: bool
+    dead_since: DeadSince
+    readings: dict[str, measure.Reading] = field(default_factory=dict)
+    deadline: float | None = None
+    _snapshot: ResidencySnapshot | None = None
+    _keep_exe: frozenset[str] | None = None
+
+    def expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def snapshot(self) -> ResidencySnapshot:
+        if self._snapshot is None:
+            self._snapshot = self.fresh_snapshot()
+        return self._snapshot
+
+    def fresh_snapshot(self) -> ResidencySnapshot:
+        return ResidencySnapshot.take(allow=self.config.package.residency_unreadable_allow)
+
+    def processes_changed(self) -> None:
+        self._snapshot = None
+
+    def keep_exe(self) -> frozenset[str]:
+        if self._keep_exe is None:
+            self._keep_exe = frozenset(_normal(p) for p in self.config.package.signal_keep_exe)
+        return self._keep_exe
+
+    def reading(self, volume: str) -> measure.Reading | None:
+        if volume not in self.readings:
+            for item in self.config.volumes:
+                if item.name == volume:
+                    self.readings[volume] = measure.read(item.path)
+        return self.readings.get(volume)
+
+
+@dataclass
+class ClassReport:
+    name: str
+    kind: str
+    status: str = "completed"
+    reason: str = ""
+    reclaimed: int = 0
+    bytes_freed: int = 0
+    would_remove: int = 0
+    deferred: int = 0
+    refused: Counter[str] = field(default_factory=Counter)
+    details: list[dict[str, Any]] = field(default_factory=list)
+    plan: list[str] = field(default_factory=list)
+    command: dict[str, Any] | None = None
+
+    def record(self, outcome: Outcome) -> None:
+        if outcome.action == "planned":
+            self.would_remove += 1
+            self.plan.append(outcome.target)
+        elif outcome.reclaimed:
+            self.reclaimed += 1
+            self.bytes_freed += outcome.bytes_freed
+        else:
+            self.refused[f"{outcome.proof.stage}/{outcome.proof.reason}"] += 1
+            if outcome.action == "error":
+                self.status = "failing"
+                self.reason = f"{outcome.proof.stage}/{outcome.proof.reason}"
+        if len(self.details) < DETAIL_LIMIT:
+            self.details.append(outcome.as_json())
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "class": self.name,
+            "kind": self.kind,
+            "status": self.status,
+            "reason": self.reason,
+            "reclaimed": self.reclaimed,
+            "bytes_freed": self.bytes_freed,
+            "would_remove": self.would_remove,
+            "deferred": self.deferred,
+            "refused": dict(sorted(self.refused.items())),
+            "plan": self.plan[:DETAIL_LIMIT],
+            "details": self.details,
+            "command": self.command,
+        }
+
+
+def _root_paths(klass: ClassConfig, config: Config) -> list[Path]:
+    return [config.roots[name].path for name in klass.roots if name in config.roots]
+
+
+def _entries(root: Path) -> list[os.DirEntry[str]]:
+    try:
+        return [e for e in os.scandir(root) if not e.name.startswith(RESERVED_PREFIX)]
+    except OSError:
+        return []
+
+
+def _is_owner_root(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_dir(follow_symlinks=False) and os.path.isfile(
+            os.path.join(entry.path, owner.OWNER_FILE)
+        )
+    except OSError:
+        return False
+
+
+def _owner_dead_past_grace(
+    path: Path, klass: ClassConfig, ctx: RunContext
+) -> tuple[owner.OwnerRecord | None, ProofResult | None]:
+    record = owner.read_record(path)
+    if record is None:
+        return None, refused("owner", "missing-record")
+    state = owner.liveness(record)
+    if state is owner.Liveness.ALIVE:
+        return record, refused("owner", "alive")
+    if state is owner.Liveness.UNKNOWN:
+        return record, refused("owner", "unknown")
+    since = ctx.dead_since.mark(record, ctx.now)
+    if ctx.now - since < klass.grace_seconds:
+        return record, refused("owner", "within-grace")
+    return record, None
+
+
+def _unreadable_detail(found) -> str:
+    return ", ".join(f"pid {pid} ({name or 'name-unreadable'})" for pid, name in found.unreadable)
+
+
+def _residency_and_flock(
+    path: Path, snapshot: ResidencySnapshot, *, residency: bool, flock: bool
+) -> ProofResult | None:
+    if residency:
+        found = snapshot.residents(path)
+        if found.state == "resident":
+            return refused("residency", "resident")
+        if found.state == "unknown":
+            reason = refused("residency", found.reason or "unknown")
+            return dataclasses.replace(reason, detail=_unreadable_detail(found))
+    if flock:
+        state = flock_state(path)
+        if state == "held":
+            return refused("flock", "held")
+        if state == "unknown":
+            return refused("flock", "unknown")
+    return None
+
+
+class OwnerRootClass:
+    def __init__(self, klass: ClassConfig) -> None:
+        self.klass = klass
+        self.name = klass.name
+
+    def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
+        for root in _root_paths(self.klass, ctx.config):
+            for entry in _entries(root):
+                if _is_owner_root(entry):
+                    yield Candidate(Path(entry.path), root, self.name)
+
+    def prove(
+        self,
+        candidate: Candidate,
+        ctx: RunContext,
+        *,
+        path: Path | None = None,
+        snapshot: ResidencySnapshot | None = None,
+    ) -> ProofResult:
+        where = path or candidate.path
+        _, refusal = _owner_dead_past_grace(where, self.klass, ctx)
+        if refusal is not None:
+            return refusal
+        refusal = _residency_and_flock(
+            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+        )
+        return refusal or PROVED
+
+
+def _newest_mtime(path: Path) -> float | None:
+    try:
+        newest = os.lstat(path).st_mtime
+    except OSError:
+        return None
+    if os.path.isdir(path) and not os.path.islink(path):
+        files = tree_files(path, AGE_FILE_LIMIT)
+        if files is None:
+            return None
+        for file in files:
+            try:
+                newest = max(newest, os.lstat(file).st_mtime)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+    return newest
+
+
+def compile_patterns(patterns: Iterable[str]) -> re.Pattern[str] | None:
+    patterns = list(patterns)
+    if not patterns:
+        return None
+    return re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns))
+
+
+class AgeResidueClass:
+    def __init__(self, klass: ClassConfig) -> None:
+        self.klass = klass
+        self.name = klass.name
+        self._match = compile_patterns(klass.match)
+        self._keep = compile_patterns(klass.exclude)
+
+    def _selected(self, name: str) -> bool:
+        if self._match is None or self._match.match(name) is None:
+            return False
+        return self._keep is None or self._keep.match(name) is None
+
+    def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
+        for root in _root_paths(self.klass, ctx.config):
+            for entry in _entries(root):
+                if self._selected(entry.name) and not _is_owner_root(entry):
+                    yield Candidate(Path(entry.path), root, self.name)
+
+    def prove(
+        self,
+        candidate: Candidate,
+        ctx: RunContext,
+        *,
+        path: Path | None = None,
+        snapshot: ResidencySnapshot | None = None,
+    ) -> ProofResult:
+        where = path or candidate.path
+        if path is None:
+            newest = _newest_mtime(where)
+            if newest is None:
+                return refused("age", "unknown")
+            if ctx.now - newest < self.klass.min_age_seconds:
+                return refused("age", "too-young")
+        refusal = _residency_and_flock(
+            where,
+            snapshot or ctx.fresh_snapshot(),
+            residency="not-resident" in self.klass.require,
+            flock="no-flock" in self.klass.require,
+        )
+        return refusal or PROVED
+
+
+def _same_user(proc: psutil.Process) -> bool | None:
+    try:
+        if sys.platform == "win32":
+            return proc.username() == psutil.Process().username()
+        return proc.uids().real == os.getuid()
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return None
+
+
+def _marker_names() -> tuple[str, ...]:
+    return ("TEMP", "TMP") if sys.platform == "win32" else ("TMPDIR",)
+
+
+def _normal(path: str) -> str:
+    resolved = os.path.normpath(os.path.realpath(path))
+    return os.path.normcase(resolved) if sys.platform == "win32" else resolved
+
+
+def _marked(proc: psutil.Process, root: Path) -> bool | None:
+    try:
+        environment = proc.environ()
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError):
+        return None
+    wanted = _normal(str(root))
+    return any(
+        environment.get(name) and _normal(environment[name]) == wanted for name in _marker_names()
+    )
+
+
+def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
+    wanted = {_normal(str(root)): root for root in roots}
+    found: dict[Path, set[int]] = {root: set() for root in roots}
+    own = os.getpid()
+    for proc in proof.PROCESS_SOURCE():
+        if proc.pid == own or _same_user(proc) is not True:
+            continue
+        try:
+            environment = proc.environ()
+        except (psutil.Error, OSError):
+            continue
+        for name in _marker_names():
+            value = environment.get(name)
+            if value and _normal(value) in wanted:
+                found[wanted[_normal(value)]].add(proc.pid)
+    return found
+
+
+class OwnerProcessClass:
+    def __init__(self, klass: ClassConfig) -> None:
+        self.klass = klass
+        self.name = klass.name
+
+    def candidates(self, ctx: RunContext) -> Iterable[process.ProcessCandidate]:
+        dead_roots = []
+        for root in _root_paths(self.klass, ctx.config):
+            for entry in _entries(root):
+                if not _is_owner_root(entry):
+                    continue
+                path = Path(entry.path)
+                _, refusal = _owner_dead_past_grace(path, self.klass, ctx)
+                if refusal is None:
+                    dead_roots.append(path)
+        if not dead_roots:
+            return
+        marked = _marked_pids(dead_roots)
+        snapshot = ctx.snapshot()
+        for path in dead_roots:
+            record = owner.read_record(path)
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            fence = {"root": str(path), "st_dev": info.st_dev, "st_ino": info.st_ino}
+            pids = marked[path] | set(snapshot.residents(path).pids)
+            for pid in sorted(pids):
+                token = owner.start_token(pid)
+                if token is not None:
+                    yield process.ProcessCandidate(
+                        pid,
+                        token,
+                        path,
+                        self.name,
+                        None if record is None else record.as_json(),
+                        fence,
+                    )
+
+    def prove(self, candidate: process.ProcessCandidate, ctx: RunContext) -> ProofResult:
+        if candidate.pid == os.getpid():
+            return refused("process", "self")
+        record, refusal = _owner_dead_past_grace(candidate.root, self.klass, ctx)
+        if refusal is not None:
+            return refusal
+        found = owner.probe(candidate.pid)
+        if found.state is owner.Liveness.DEAD:
+            return refused("process", "gone")
+        if found.state is owner.Liveness.UNKNOWN:
+            return refused("process", "unknown")
+        if found.start_token != candidate.start_token:
+            return refused("process", "token-changed")
+        try:
+            proc = psutil.Process(candidate.pid)
+        except psutil.Error:
+            return refused("process", "gone")
+        same = _same_user(proc)
+        if same is None:
+            return refused("process", "user-unknown")
+        if not same:
+            return refused("process", "other-user")
+        if record is None or candidate.start_token <= record.start_token:
+            return refused("process", "not-younger-than-owner")
+        marker = _marked(proc, candidate.root)
+        if marker is None:
+            return refused("process", "environ-unknown")
+        if not marker:
+            return refused("process", "no-marker")
+        if hasattr(os, "getsid"):
+            if record.sid is None:
+                return refused("process", "owner-sid-unknown")
+            sid = owner.session_id(candidate.pid)
+            if sid is None:
+                return refused("process", "session-unknown")
+            if sid != record.sid:
+                return refused("process", "left-session")
+        keep = ctx.keep_exe()
+        if keep:
+            try:
+                exe = proc.exe()
+            except (psutil.Error, OSError):
+                return refused("process", "exe-unknown")
+            if not exe or _normal(exe) in keep:
+                return refused("process", "keep-exe")
+        return PROVED
+
+
+def shortfall_bytes(reading: measure.Reading, config: Config) -> int:
+    target = config.pressure.act_pct - config.pressure.exit_margin_pct
+    total = reading.bytes_used + reading.bytes_avail
+    return max(0, math.ceil(reading.bytes_used - target / 100.0 * total))
+
+
+def render_tool_argv(
+    argv: Iterable[str], *, volume: str | None, shortfall: int | None
+) -> list[str]:
+    rendered = []
+    for part in argv:
+        if volume is not None:
+            part = part.replace("{volume}", volume)
+        if shortfall is not None:
+            part = part.replace("{shortfall_bytes}", str(shortfall))
+        rendered.append(part)
+    return rendered
+
+
+class ToolCommandClass:
+    def __init__(self, klass: ClassConfig) -> None:
+        self.klass = klass
+        self.name = klass.name
+
+    def execute(self, ctx: RunContext) -> ClassReport:
+        report = ClassReport(self.name, self.klass.kind)
+        volume_path: str | None = None
+        shortfall: int | None = None
+        if self.klass.volume is not None:
+            reading = ctx.reading(self.klass.volume)
+            if reading is None or reading.status != "ok":
+                report.status = "skipped-unknown-reading"
+                report.reason = "no-reading" if reading is None else reading.reason
+                return report
+            volume_path = reading.path
+            shortfall = shortfall_bytes(reading, ctx.config)
+            if shortfall == 0:
+                report.status = "skipped-not-needed"
+                return report
+        argv = render_tool_argv(self.klass.run, volume=volume_path, shortfall=shortfall)
+        report.command = {"argv": argv}
+        if ctx.dry_run or not ctx.config.class_apply(self.klass):
+            report.status = "skipped-dry-run"
+            return report
+        result = process.run_command(argv, timeout=self.klass.timeout_seconds)
+        report.command.update({"exit": result.returncode, "reason": result.reason})
+        if result.returncode != 0:
+            report.status = "failing"
+            report.reason = result.reason or f"exit-{result.returncode}"
+            report.command["stderr"] = result.stderr_excerpt
+        return report
+
+
+COMMAND_RESULT_KEYS = {"reclaimed": int, "bytes_freed": int, "refused": int, "errors": list}
+
+
+class CommandClass:
+    def __init__(self, klass: ClassConfig) -> None:
+        self.klass = klass
+        self.name = klass.name
+
+    def execute(self, ctx: RunContext) -> ClassReport:
+        report = ClassReport(self.name, self.klass.kind)
+        argv = list(self.klass.run)
+        if ctx.dry_run or not ctx.config.class_apply(self.klass):
+            argv.append("--dry-run")
+        result = process.run_command(argv, timeout=self.klass.timeout_seconds)
+        report.command = {"argv": argv, "exit": result.returncode, "reason": result.reason}
+        parsed: Any = None
+        if result.returncode == 0:
+            try:
+                parsed = json.loads(result.stdout)
+            except ValueError:
+                parsed = None
+        valid = isinstance(parsed, dict) and all(
+            isinstance(parsed.get(key), kind) and not isinstance(parsed.get(key), bool)
+            for key, kind in COMMAND_RESULT_KEYS.items()
+        )
+        if not valid:
+            report.status = "failing"
+            report.reason = result.reason or (
+                f"exit-{result.returncode}" if result.returncode else "unparsable-output"
+            )
+            report.command["stderr"] = result.stderr_excerpt
+            return report
+        report.reclaimed = parsed["reclaimed"]
+        report.bytes_freed = parsed["bytes_freed"]
+        report.refused["command/refused"] = parsed["refused"]
+        report.command["result"] = parsed
+        if parsed["errors"]:
+            report.status = "failing"
+            report.reason = "command-errors"
+        return report
+
+
+def build(klass: ClassConfig) -> Any:
+    kinds = {
+        "owner-root": OwnerRootClass,
+        "owner-process": OwnerProcessClass,
+        "age-residue": AgeResidueClass,
+        "tool-command": ToolCommandClass,
+        "command": CommandClass,
+    }
+    return kinds[klass.kind](klass)

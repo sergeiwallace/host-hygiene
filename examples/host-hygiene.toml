@@ -1,0 +1,111 @@
+# Template config for host-hygiene. Copy it to the path `host-hygiene config check` reports
+# (or pass --config), then run `host-hygiene run --pass fast --dry-run` to see the plan.
+# apply = false ships the template in plan-only mode; set it to true once the plan looks right.
+
+[package]
+apply = false
+state_dir = "auto"
+event_budget_seconds = 60
+delete_veto = []
+scheduler = "native"
+pre_run = []
+# A same-user process whose open files and cwd cannot be read keeps every root, because it
+# might hold a file in one. Each entry here is a declared trust that the matching process holds
+# no file in a reap root. Two forms, POSIX only:
+#   { exe = "/usr/sbin/example-daemon" }  its executable resolves to this root-owned,
+#                                          read-only path
+#   { name = "sshd", root_parent = "sshd" }  its name is sshd and its parent (not pid 1) is a
+#                                          root-owned sshd that started before it
+residency_unreadable_allow = []
+
+[[volume]]
+name = "tmp"
+path = "{tmp}"
+
+[[volume]]
+name = "home"
+path = "{home}"
+
+[pressure]
+warn_pct = 80
+act_pct = 90
+critical_pct = 95
+exit_margin_pct = 5
+time_to_full_minutes = 120
+
+[[root]]
+name = "tmp"
+path = "{tmp}"
+
+[[class]]
+name = "session-scratch"
+kind = "owner-root"
+roots = ["tmp"]
+grace_seconds = 60
+
+# Ends processes a dead owner left behind, one proved pid at a time. A process is a
+# candidate only when it runs as the same user, started after the owner (by start token),
+# is still in the owner's session, and its TMPDIR (TEMP or TMP on Windows) equals the
+# owner root. A process without that marker is never signalled; while it is resident in
+# the root, residency alone keeps the root.
+[[class]]
+name = "session-leftovers"
+kind = "owner-process"
+roots = ["tmp"]
+grace_seconds = 60
+term_seconds = 10
+
+[[class]]
+name = "tmp-residue"
+kind = "age-residue"
+roots = ["tmp"]
+match = ["pytest-of-*", "tmp*"]
+exclude = ["systemd-private-*"]
+min_age_seconds = 21600
+require = ["not-resident", "no-flock", "visible"]
+
+[[class]]
+name = "uv-cache"
+kind = "tool-command"
+run = ["uv", "cache", "prune"]
+timeout_seconds = 600
+
+[[pass]]
+name = "fast"
+classes = ["session-leftovers", "session-scratch", "tmp-residue"]
+every_seconds = 300
+on = ["session-end", "agent-end", "pytest-end", "worktree-removed", "install", "pressure"]
+
+[[pass]]
+name = "daily"
+classes = ["session-leftovers", "session-scratch", "tmp-residue", "uv-cache"]
+every_seconds = 86400
+on = ["install"]
+
+# A profile overlay: select it with --profile. It may add, remove or retune classes and passes,
+# never change a class's kind or require list.
+[profile.example-linux]
+platform = "linux"
+
+[profile.example-windows-hook]
+platform = "windows"
+scheduler = "hook"
+reason = "this host may not register scheduled tasks; its own hooks call host-hygiene event"
+
+[profile.example-macos]
+platform = "macos"
+
+# Thins APFS local snapshots only when the home volume is over act_pct, by the bytes needed to
+# get back under act_pct minus exit_margin_pct.
+[[profile.example-macos.class]]
+name = "local-snapshots"
+kind = "tool-command"
+volume = "home"
+run = ["/usr/bin/tmutil", "thinlocalsnapshots", "{volume}", "{shortfall_bytes}", "1"]
+timeout_seconds = 300
+
+[[profile.example-macos.pass]]
+name = "pressure-relief"
+classes = ["local-snapshots"]
+every_seconds = 3600
+on = ["pressure", "low-disk"]

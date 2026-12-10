@@ -1,0 +1,403 @@
+"""One pass: single-flight lock, pre_run, measure, classes, proofs, reclaim, history."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from host_hygiene import delete, history, measure, policy, process, state
+from host_hygiene import proof as _proof
+from host_hygiene.classes import (
+    AgeResidueClass,
+    ClassReport,
+    DeadSince,
+    OwnerProcessClass,
+    OwnerRootClass,
+    RunContext,
+    build,
+)
+from host_hygiene.config import Config
+from host_hygiene.proof import (
+    Outcome,
+    Visibility,
+    bind,
+    refused,
+    under_visibility,
+)
+
+HELD_EXIT = 75
+PRE_RUN_TIMEOUT_SECONDS = 300.0
+PRESSURE_STATE_FILE = "pressure-state.json"
+DEAD_SINCE_KEEP_SECONDS = 7 * 86400
+HISTORY_WINDOW_SECONDS = 3600
+
+
+def history_root(config: Config) -> Path:
+    return config.package.state_dir / "history"
+
+
+def mechanism(pass_name: str) -> str:
+    return f"pass-{pass_name}"
+
+
+@dataclass
+class PassResult:
+    pass_name: str
+    outcome: str
+    trigger: str
+    dry_run: bool
+    started: float
+    ended: float = 0.0
+    reason: str = ""
+    classes: list[dict[str, Any]] = field(default_factory=list)
+    volumes: list[dict[str, Any]] = field(default_factory=list)
+    visibility: dict[str, Any] | None = None
+    pressure: bool = False
+
+    @property
+    def exit_code(self) -> int:
+        return 1 if self.outcome == "failing" else 0
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "pass": self.pass_name,
+            "outcome": self.outcome,
+            "trigger": self.trigger,
+            "dry_run": self.dry_run,
+            "started": self.started,
+            "ended": self.ended,
+            "reason": self.reason,
+            "classes": self.classes,
+            "volumes": self.volumes,
+            "visibility": self.visibility,
+            "pressure": self.pressure,
+        }
+
+
+def _try_lock(descriptor: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(descriptor: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def single_flight(path: Path, *, wait_seconds: float = 0.0) -> Iterator[bool]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + wait_seconds
+    try:
+        while not _try_lock(descriptor):
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.02)
+        try:
+            yield True
+        finally:
+            _unlock(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _load_pressure_state(config: Config) -> dict[str, Any]:
+    return state.read_json(config.package.state_dir / PRESSURE_STATE_FILE).value or {}
+
+
+def _save_pressure_state(config: Config, value: dict[str, Any]) -> None:
+    state.write_json(config.package.state_dir / PRESSURE_STATE_FILE, value)
+
+
+def _samples(config: Config, path: str, now: float) -> list[tuple[float, int, int]]:
+    found = []
+    for name in config.passes:
+        records = history.recent(
+            mechanism(name), root=history_root(config), since=now - HISTORY_WINDOW_SECONDS
+        ).records
+        for record in records:
+            for volume in record.get("volumes", []):
+                if volume.get("path") == path and volume.get("status") == "ok":
+                    found.append(
+                        (float(record["ended"]), volume["bytes_used"], volume["bytes_avail"])
+                    )
+    return found
+
+
+def _measure(config: Config, now: float) -> tuple[dict[str, measure.Reading], list[dict], bool]:
+    readings = {}
+    rows = []
+    pressured = False
+    previous = _load_pressure_state(config)
+    state = {}
+    for volume in config.volumes:
+        reading = measure.read(volume.path)
+        readings[volume.name] = reading
+        tier = policy.classify(
+            reading,
+            config.pressure.band,
+            policy.VolumeTierState.from_json(previous.get(volume.name)),
+            now,
+        )
+        state[volume.name] = tier.as_json()
+        samples = _samples(config, reading.path, now)
+        if reading.status == "ok":
+            samples.append((now, reading.bytes_used, reading.bytes_avail))
+        ttf = policy.time_to_full_seconds(samples)
+        filling = ttf is not None and ttf < config.pressure.time_to_full_minutes * 60
+        pressured = pressured or tier.acting or filling
+        rows.append(
+            {
+                "name": volume.name,
+                **reading.as_json(),
+                "tier": tier.tier.value,
+                "time_to_full_seconds": ttf,
+            }
+        )
+    _save_pressure_state(config, state)
+    return readings, rows, pressured
+
+
+@dataclass
+class Cursor:
+    class_index: int = 0
+    after: str | None = None
+    problem: str = ""
+
+
+def cursor_path(config: Config, pass_name: str) -> Path:
+    return config.package.state_dir / "cursors" / f"{pass_name}.json"
+
+
+def load_cursor(config: Config, pass_name: str) -> Cursor:
+    found = state.read_json(cursor_path(config, pass_name))
+    if found.corrupt:
+        return Cursor(problem=found.problem)
+    value = found.value or {}
+    index, after = value.get("class_index", 0), value.get("after")
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        return Cursor(problem="malformed")
+    if after is not None and not isinstance(after, str):
+        return Cursor(problem="malformed")
+    return Cursor(index, after)
+
+
+def _deferred(ctx: RunContext, report: ClassReport, remaining: int) -> None:
+    report.status = "deferred"
+    report.deferred += remaining
+
+
+def _done_prefix(ordered: list[str], done: set[str], after: str | None) -> str | None:
+    last = after
+    for path in ordered:
+        if path not in done:
+            break
+        last = path
+    return last
+
+
+def _path_class(
+    engine: Any, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
+) -> str | None:
+    found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
+    if after is not None:
+        found_all = [c for c in found_all if str(c.path) > after]
+    ordered = [str(c.path) for c in found_all]
+    done: set[str] = set()
+    proved = []
+    for position, found in enumerate(found_all):
+        if ctx.expired():
+            _deferred(ctx, report, len(found_all) - position)
+            return _done_prefix(ordered, done, after)
+        candidate = bind(found, limit=ctx.config.package.manifest_limit)
+        if candidate is None:
+            report.record(Outcome(str(found.path), refused("manifest", "unknown"), "kept"))
+            done.add(str(found.path))
+            continue
+        proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot())
+        proof = under_visibility(proof, ctx.visibility)
+        if proof.proved:
+            proved.append(candidate)
+        else:
+            report.record(Outcome(str(candidate.path), proof, "kept"))
+            done.add(str(candidate.path))
+    vetoed = delete.veto([str(c.path) for c in proved], ctx.config.package.delete_veto)
+    for position, candidate in enumerate(proved):
+        if ctx.expired():
+            _deferred(ctx, report, len(proved) - position)
+            return _done_prefix(ordered, done, after)
+        done.add(str(candidate.path))
+        if str(candidate.path) in vetoed:
+            report.record(Outcome(str(candidate.path), refused("veto", "kept-by-veto"), "kept"))
+            continue
+
+        def reprove(path: Path, candidate=candidate):
+            return under_visibility(engine.prove(candidate, ctx, path=path), ctx.visibility)
+
+        report.record(delete.reclaim(candidate, reprove, apply=apply))
+    return None
+
+
+def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassReport, apply: bool):
+    found_all = list(engine.candidates(ctx))
+    for position, candidate in enumerate(found_all):
+        if ctx.expired():
+            _deferred(ctx, report, len(found_all) - position)
+            return
+
+        def reprove(candidate=candidate):
+            return under_visibility(engine.prove(candidate, ctx), ctx.visibility)
+
+        outcome = process.terminate(
+            candidate,
+            reprove,
+            apply=apply,
+            term_seconds=engine.klass.term_seconds,
+            broker=ctx.config.package.signal_broker,
+        )
+        if outcome.reclaimed:
+            ctx.processes_changed()
+        report.record(outcome)
+
+
+def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassReport, str | None]:
+    klass = ctx.config.classes[name]
+    engine = build(klass)
+    apply = ctx.config.class_apply(klass) and not ctx.dry_run
+    if hasattr(engine, "execute"):
+        return engine.execute(ctx), None
+    report = ClassReport(name, klass.kind)
+    resume = None
+    try:
+        if isinstance(engine, OwnerProcessClass):
+            _process_class(engine, ctx, report, apply)
+        elif isinstance(engine, OwnerRootClass | AgeResidueClass):
+            resume = _path_class(engine, ctx, report, apply, after)
+    except OSError as error:
+        report.status = "failing"
+        report.reason = f"{type(error).__name__}-{error.errno}"
+    return report, resume
+
+
+def _pre_run(config: Config, trigger: str) -> tuple[str, str]:
+    if not config.package.pre_run or trigger == "pressure":
+        return "", ""
+    result = process.run_command(config.package.pre_run, timeout=PRE_RUN_TIMEOUT_SECONDS)
+    if result.returncode == 0:
+        return "", ""
+    if result.returncode == HELD_EXIT:
+        return "held", "pre-run-exit-75"
+    return "failing", result.reason or f"pre-run-exit-{result.returncode}"
+
+
+def record(config: Config, result: PassResult) -> PassResult:
+    result.ended = time.time()
+    error = history.record_run(
+        mechanism(result.pass_name), result.as_json(), root=history_root(config)
+    )
+    if error is not None:
+        print(f"host-hygiene: history not written ({error})", file=sys.stderr)
+    return result
+
+
+def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
+    cursor = load_cursor(config, pass_name)
+    if cursor.problem:
+        result.reason = f"cursor-unreadable-{cursor.problem}"
+    names = config.passes[pass_name].classes
+    start = cursor.class_index if cursor.class_index < len(names) else 0
+    after = cursor.after if start == cursor.class_index else None
+    for index in range(start, len(names)):
+        name = names[index]
+        if ctx.expired():
+            result.classes.append({"class": name, "status": "deferred"})
+            continue
+        report, resume = _run_class(name, ctx, after if index == start else None)
+        result.classes.append(report.as_json())
+        if report.status == "failing":
+            result.outcome = "failing"
+            result.reason = result.reason or f"{name}:{report.reason}"
+        if report.status == "deferred" and result.outcome != "failing":
+            result.outcome = "partial-deferred"
+        if report.status == "deferred" or (ctx.expired() and index + 1 < len(names)):
+            next_index = index if report.status == "deferred" else index + 1
+            if result.outcome != "failing":
+                result.outcome = "partial-deferred"
+            if not cursor.problem:
+                state.write_json(
+                    cursor_path(config, pass_name),
+                    {"class_index": next_index, "after": resume if next_index == index else None},
+                )
+            for rest in names[index + 1 :]:
+                result.classes.append({"class": rest, "status": "deferred"})
+            return
+    if not cursor.problem:
+        state.write_json(cursor_path(config, pass_name), {})
+
+
+def run_pass(
+    config: Config,
+    pass_name: str,
+    *,
+    dry_run: bool = False,
+    trigger: str = "manual",
+    deadline: float | None = None,
+    visibility: Visibility | None = None,
+    follow_pressure: bool = True,
+) -> PassResult:
+    if pass_name not in config.passes:
+        raise KeyError(pass_name)
+    started = time.time()
+    budget = time.monotonic() + config.passes[pass_name].time_budget_seconds
+    deadline = budget if deadline is None else min(deadline, budget)
+    lock = config.package.state_dir / "locks" / f"{pass_name}.lock"
+    with single_flight(lock) as held:
+        if not held:
+            return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
+        result = PassResult(pass_name, "completed", trigger, dry_run, started)
+        outcome, reason = _pre_run(config, trigger)
+        if outcome:
+            result.outcome, result.reason = outcome, reason
+            return record(config, result)
+        now = time.time()
+        readings, result.volumes, result.pressure = _measure(config, now)
+        seen = visibility if visibility is not None else _proof.scan_visibility()
+        result.visibility = seen.as_json()
+        dead_since = DeadSince.load(config.package.state_dir)
+        ctx = RunContext(config, now, seen, dry_run, dead_since, readings, deadline)
+        _classes(config, pass_name, ctx, result)
+        dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
+        record(config, result)
+    if follow_pressure and result.pressure and trigger != "pressure":
+        from host_hygiene import trigger as events
+
+        events.on_event("pressure", config=config, source=f"pass:{pass_name}")
+    return result

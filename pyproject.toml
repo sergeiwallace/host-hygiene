@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "host-hygiene"
+version = "0.1.0"
+description = "Proof-gated cleanup of temp, scratch, test and cache residue on Linux, macOS and Windows"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["psutil>=6", "platformdirs>=4"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Framework :: Pytest",
+]
+
+[project.scripts]
+host-hygiene = "host_hygiene.cli:main"
+
+[project.entry-points.pytest11]
+host_hygiene = "host_hygiene.pytest_plugin"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/host_hygiene"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:host_hygiene"
+markers = ["real_visibility: read the host's real process visibility"]
