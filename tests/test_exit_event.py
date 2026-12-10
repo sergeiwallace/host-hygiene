@@ -12,6 +12,7 @@ from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
 
 from host_hygiene import owner, pytest_plugin, trigger
 from host_hygiene.cli import main
+from host_hygiene.state import single_flight
 
 GRACE = 1.0 * TIME_SCALE
 NO_BROKER_ON_MACOS = "macOS: no race-free process handle; signalling needs a broker"
@@ -171,6 +172,29 @@ def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, 
     assert len(drained) == 1
     assert not first_root.exists()
     assert not second_root.exists()
+
+
+def test_given_a_busy_worker_then_a_queued_and_a_coalesced_exit_event_each_return_at_once(
+    setup, children, capsys
+):
+    long_grace = 30 * TIME_SCALE
+    _write(setup, grace=long_grace, process_grace=long_grace)
+    root, process = _pytest_root(setup, children)
+    children.stop(process)
+    quick = 2 * TIME_SCALE
+    replies = []
+
+    with single_flight(setup.state / "events" / "worker.lock") as held:
+        assert held
+        for _ in range(2):
+            replies.append(_event(capsys, setup, process.pid))
+
+    assert [(code, value["status"], value["reason"]) for code, value, _ in replies] == [
+        (0, "queued", "worker-busy"),
+        (0, "coalesced", "worker-busy"),
+    ]
+    assert all(elapsed < quick for _, _, elapsed in replies)
+    assert root.exists()
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason=NO_BROKER_ON_MACOS)
