@@ -133,7 +133,17 @@ class FakeApi:
         return self.cron if platform == "cron" else UNAVAILABLE
 
 
+def _isolated_home(setup, monkeypatch) -> None:
+    home = setup.tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
 def _install(setup, capsys, monkeypatch, cron: dict, *extra: str):
+    _isolated_home(setup, monkeypatch)
     fake = FakeApi(cron)
     monkeypatch.setattr(api, "install", fake.install)
     code, out, _ = run_cli(capsys, "schedule", "install", "--config", str(setup.file), *extra)
