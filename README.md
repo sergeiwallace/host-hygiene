@@ -207,6 +207,14 @@ or through `Start-Process` on Windows.
   the proofs are run again, and each descendant is renamed into a fresh 0700 isolation dir,
   compared with the manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
   the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
+- The move into quarantine goes relative to the holder dir's open handle, never its path: a
+  directory fd on POSIX, and on Windows a handle opened without delete sharing and passed as
+  `RootDirectory` to `SetFileInformationByHandle(FileRenameInfo)` on the candidate's own handle.
+  A holder swapped for a link or junction cannot redirect the move out of the root. A holder
+  that cannot be opened and identity-checked, or a rename call that fails, keeps the candidate
+  in place with `quarantine/holder-unverified`; a candidate that cannot be opened for the move,
+  or a POSIX rename denied by permissions, is kept with `quarantine/rename-denied`. The holder is checked again after the move; if
+  that check fails, the kept outcome carries `moved_to`, the entry's actual location.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
