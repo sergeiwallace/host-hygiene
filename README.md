@@ -154,6 +154,12 @@ no fallback is tried. `status --json` names the backend in use.
 `status` exits 1 when a pass is stale (no success in twice its interval), failing (three
 failures in a row), never run more than twice its interval after install, or unknown. A corrupt
 history or state file reads as unknown, is named in `problems`, and is left in place.
+`status --json` also lists each root's quarantine leftovers (entries and bytes), which a
+refused or interrupted delete leaves behind for you to inspect.
+
+Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-removed`,
+`install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
+pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
 ## Safety contract
 
@@ -167,6 +173,10 @@ history or state file reads as unknown, is named in `problems`, and is left in p
   manifest there, and only then unlinked. Directories are removed with `rmdir`. Any entry not in
   the manifest, or any mismatch, stops the candidate with `changed-after-proof`.
 - A delete never crosses a mount boundary or follows a symlink out of its root.
+- The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
+  user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.
+- An owner record with no session id on POSIX refuses its leftover processes with
+  `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
 - `apply = false` plans only. A dry run changes nothing.
 - `pre_run` exiting 75 holds the pass with nothing deleted; a pass started by pressure skips it.
@@ -214,8 +224,9 @@ root-owned parent, which takes a privilege escalation, and that is outside the m
 - Windows: there is no flock. The lock proof opens each file with an exclusive sharing mode; a
   file another process holds open fails that open and reads as locked. `msvcrt.locking` is a
   byte-range lock, not a flock, and is not used. Residency uses the Restart Manager. Deletes go
-  by handle: the entry is opened with `DELETE`, its identity compared, and the delete disposition
-  set on that same handle. Processes are ended with `OpenProcess` and `TerminateProcess` after
+  by handle: the entry is opened with `DELETE`, its identity compared, a read-only bit cleared
+  through that handle, and the delete disposition set on the same handle. A sharing violation
+  on the open is retried once, then the candidate is refused with `sharing-violation`. Processes are ended with `OpenProcess` and `TerminateProcess` after
   the start time on the handle is compared.
 - macOS: there is no race-free process handle, so the package never signals a process itself.
   It signals only through `signal_broker`, and only for an owner whose record carries a
