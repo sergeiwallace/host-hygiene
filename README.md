@@ -65,7 +65,7 @@ state dir) and any name defined in a `[vars]` table.
 [package]
 apply = false               # false: plan only, never delete or signal
 state_dir = "auto"          # history, cursors, the event queue, the scheduler record
-event_budget_seconds = 120  # wall time one event may spend; must exceed every owner-root grace
+event_budget_seconds = 120  # time for an event's passes after its grace wait; >= term_seconds + 30
 delete_veto = []            # argv run with candidate paths on stdin; a printed path is kept
 scheduler = "native"        # native; hook only inside a profile, with a reason
 pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail
@@ -115,12 +115,15 @@ Class kinds:
   dead for `grace_seconds`, nothing is resident in it, no file in it is locked, and every
   process was visible. The grace clock starts at the first DEAD reading, taken either by a pass
   or by an exit event that names the owner with `--pid` or `--path`. An exit event records that
-  reading at the event's time, waits until it is `grace_seconds` old inside
-  `event_budget_seconds`, and then runs its passes, so the exit itself reaps the root. Events
-  that arrive while one is waiting coalesce into that one drain. A process that dies with no
-  event (a crash, a kill) is reaped by a later fast pass once `grace_seconds` have passed since
-  the pass that first read it DEAD. `config check` refuses an `event_budget_seconds` that is not
-  greater than the largest owner-root `grace_seconds`.
+  reading at the event's time and waits until it is as old as the largest `grace_seconds` of the
+  `owner-root` and `owner-process` classes in the passes it runs. Only then does
+  `event_budget_seconds` start for those passes, so the wait never uses up the budget, and the
+  exit itself reaps the root. If a slow host still overruns the budget, the passes not yet run
+  are recorded `deferred` and the next fast pass runs them. Events that arrive while one is
+  waiting coalesce into that one drain. A process that dies with no event (a crash, a kill) is
+  reaped by a later fast pass once `grace_seconds` have passed since the pass that first read it
+  DEAD. `config check` refuses an `event_budget_seconds` below the largest `term_seconds` of the
+  evented `owner-process` classes plus 30 seconds.
 - `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
   runs as the same user, started after the owner (compared by start token), is still in the
   owner's session, and its `TMPDIR` (`TEMP` or `TMP` on Windows) equals the owner root. A
