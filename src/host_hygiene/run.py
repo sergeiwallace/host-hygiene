@@ -421,7 +421,7 @@ def run_pass(
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
         _locked_pass(config, pass_name, result, visibility, deadline)
-    if follow_pressure and result.pressure and trigger != "pressure":
+    if follow_pressure and not dry_run and result.pressure and trigger != "pressure":
         from host_hygiene import trigger as events
 
         events.on_event("pressure", config=config, source=f"pass:{pass_name}")

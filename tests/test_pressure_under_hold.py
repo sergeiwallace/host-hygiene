@@ -110,8 +110,8 @@ def _history(setup, pass_name: str) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def _run(capsys, setup):
-    return cli_json(capsys, "run", "--pass", "fast", "--config", str(setup.file))
+def _run(capsys, setup, *extra):
+    return cli_json(capsys, "run", "--pass", "fast", "--config", str(setup.file), *extra)
 
 
 @pytest.mark.parametrize("level", ["act", "critical"])
@@ -191,3 +191,20 @@ def test_given_an_unheld_pass_when_it_runs_then_pressure_follows_acting_or_unkno
     assert value["pressure"] is fires
     assert not own.exists()
     assert relief.exists() is not fires
+
+
+@pytest.mark.parametrize("pre_run_exit", [75, None])
+def test_given_a_dry_run_with_a_volume_at_act_when_it_runs_then_nothing_is_deleted_anywhere(
+    setup, children, monkeypatch, capsys, pre_run_exit
+):
+    own, relief = _scenario(setup, children, monkeypatch, pre_run_exit=pre_run_exit, level="act")
+
+    code, value = _run(capsys, setup, "--dry-run")
+
+    assert code == 0
+    assert value["dry_run"] is True
+    assert value["pressure"] is True
+    assert own.exists()
+    assert relief.exists()
+    assert _history(setup, "relief") == []
+    assert [r["pressure"] for r in _history(setup, "fast")] == [True]

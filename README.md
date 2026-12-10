@@ -35,9 +35,10 @@ host-hygiene run --pass fast --dry-run --config examples/host-hygiene.toml
 ```
 
 `config check` prints the effective config and exits 0, or lists every problem and exits 2.
-A dry run prints the plan (`would_remove`, and the reason each kept path was kept) and changes
-nothing. The template ships with `apply = false`, so even a real run only plans until you turn
-`apply` on.
+A dry run prints the plan (`would_remove`, and the reason each kept path was kept) and deletes
+nothing: it fires no `pressure` event, and its `pressure` field shows whether a real run would
+have fired one. The template ships with `apply = false`, so even a real run only plans until
+you turn `apply` on.
 
 Without `--config`, the config is read from `HOST_HYGIENE_CONFIG`, else from the platform's
 user config directory (`host-hygiene.toml` under `platformdirs.user_config_dir`).
@@ -155,7 +156,8 @@ volume's tier and time-to-full. A volume is under pressure when its tier is `act
 `critical`, or when it would fill within `time_to_full_minutes`. A volume that cannot be read is `unknown`. When a pass that was not
 started by pressure finishes with a volume under pressure or `unknown`, it fires the `pressure`
 event in its own process, as `host-hygiene event pressure` would, so the passes whose `on` lists
-`pressure` run at the priority of the unit or command that started the pass.
+`pressure` run at the priority of the unit or command that started the pass. A dry run never
+fires it.
 
 `pre_run` runs before each pass that was not started by pressure:
 
@@ -263,7 +265,7 @@ or through `Start-Process` on Windows.
 - An owner record with no session id on POSIX refuses its leftover processes with
   `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
-- `apply = false` plans only. A dry run changes nothing.
+- `apply = false` plans only. A dry run deletes nothing and fires no pressure pass, held or not.
 - `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act`,
   `critical` or filling still fires the pressure pass; a pass started by pressure skips it.
 
