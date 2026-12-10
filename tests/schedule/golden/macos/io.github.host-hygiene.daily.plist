@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.host-hygiene.daily</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/example/bin/python3</string>
+		<string>-m</string>
+		<string>host_hygiene</string>
+		<string>run</string>
+		<string>--pass</string>
+		<string>daily</string>
+		<string>--config</string>
+		<string>/srv/example config/host-hygiene.toml</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>86400</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>{home}/Library/Application Support/host-hygiene/logs/io.github.host-hygiene.daily.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>{home}/Library/Application Support/host-hygiene/logs/io.github.host-hygiene.daily.err.log</string>
+</dict>
+</plist>
