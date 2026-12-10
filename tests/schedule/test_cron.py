@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 import pytest
 
 from host_hygiene.schedule import cron
 from host_hygiene.schedule.native import PassSpec
+
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="cron is not used on Windows")
 
 FOREIGN = (
     b"MAILTO=someone@example.com\n"
@@ -152,6 +155,7 @@ def test_given_nothing_of_ours_when_removed_then_unchanged_and_not_written(fake_
     assert fake_crontab.calls() == ["-l"]
 
 
+@POSIX_ONLY
 def test_given_crontab_absent_when_installed_then_unavailable(no_crontab, pass_table):
     result = cron.install(pass_table)
 
@@ -197,6 +201,15 @@ def test_given_installed_lines_when_status_then_each_pass_is_listed(fake_crontab
     assert rows[1].detail == "*/5 * * * *"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the Windows refusal only applies on Windows")
+def test_given_windows_when_cron_installed_then_unavailable_without_running_crontab(pass_table):
+    result = cron.install(pass_table)
+
+    assert result.state == "unavailable"
+    assert "cron is not available on Windows" in result.reason
+
+
+@POSIX_ONLY
 def test_given_crontab_absent_when_status_then_reason_and_no_rows(no_crontab):
     reason, rows = cron.status()
 
