@@ -136,7 +136,7 @@ def _measure(config: Config, now: float) -> Measured:
         ttf = policy.time_to_full_seconds(samples)
         filling = ttf is not None and ttf < config.pressure.time_to_full_minutes * 60
         pressured = pressured or tier.acting or filling
-        measured_pressure = measured_pressure or tier.over_act or filling
+        measured_pressure = measured_pressure or tier.measured_over_act or filling
         rows.append(
             {
                 "name": volume.name,

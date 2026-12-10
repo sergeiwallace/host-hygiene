@@ -95,6 +95,14 @@ class VolumeTierState:
         return self.tier in (Tier.ACT, Tier.CRITICAL)
 
     @property
+    def measured_over_act(self) -> bool:
+        return any(
+            state.tier in (Tier.ACT, Tier.CRITICAL)
+            for name, state in self.dimensions.items()
+            if name not in self.skipped
+        )
+
+    @property
     def acting(self) -> bool:
         return self.over_act or self.tier is Tier.UNKNOWN
 

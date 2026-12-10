@@ -164,7 +164,9 @@ fires it.
 - Exit 0 runs the pass.
 - Exit 75 holds it. A held pass still measures its volumes and records them, runs no class and
   deletes nothing. It fires the `pressure` event only when a volume is `act` or `critical` by
-  its reading, or filling by time-to-full; an `unknown` volume does not override the hold.
+  a reading taken in this pass, or filling by time-to-full. An `unknown` volume does not
+  override the hold, and neither does a dimension that is unreadable now and keeps its earlier
+  tier.
 - Any other exit records the pass `failing` before it measures anything, and fires no
   `pressure` event.
 
@@ -266,8 +268,9 @@ or through `Start-Process` on Windows.
   `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
 - `apply = false` plans only. A dry run deletes nothing and fires no pressure pass, held or not.
-- `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act`,
-  `critical` or filling still fires the pressure pass; a pass started by pressure skips it.
+- `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act` or
+  `critical` by this pass's reading, or filling, still fires the pressure pass; a pass started
+  by pressure skips it.
 
 ## Unreadable processes and the allow list
 

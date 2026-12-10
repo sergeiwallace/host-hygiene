@@ -37,6 +37,10 @@ def _reading(path, level: str) -> measure.Reading:
     )
 
 
+def _quota_reading(path, quota: measure.QuotaReading) -> measure.Reading:
+    return measure.Reading(str(path), 1, "ok", "", 1000, 500, 500, 50.0, None, quota)
+
+
 def _write(setup, pre_run_exit: int | None) -> None:
     relief = setup.tmp_path / "relief"
     relief.mkdir()
@@ -208,3 +212,32 @@ def test_given_a_dry_run_with_a_volume_at_act_when_it_runs_then_nothing_is_delet
     assert relief.exists()
     assert _history(setup, "relief") == []
     assert [r["pressure"] for r in _history(setup, "fast")] == [True]
+
+
+def test_given_a_held_pass_whose_act_is_now_unreadable_when_it_runs_then_no_pressure_pass_runs(
+    setup, children, monkeypatch, capsys
+):
+    _write(setup, 75)
+    relief_root = setup.tmp_path / "relief"
+    over = measure.QuotaReading("ok", "user", 0, used_bytes=92, soft_bytes=100)
+    monkeypatch.setattr(measure, "read", lambda path: _quota_reading(path, over))
+    first = children.start()
+    owner.create_root(relief_root, label="t", pid=first.pid, producer="test")
+    children.stop(first)
+    _run(capsys, setup)
+    assert [r["outcome"] for r in _history(setup, "relief")] == ["completed"]
+
+    second = children.start()
+    relief = owner.create_root(relief_root, label="u", pid=second.pid, producer="test")
+    children.stop(second)
+    unreadable = measure.QuotaReading("unreadable", "user", 0, "EIO")
+    monkeypatch.setattr(measure, "read", lambda path: _quota_reading(path, unreadable))
+
+    code, value = _run(capsys, setup)
+
+    assert code == 0
+    assert value["outcome"] == "held"
+    assert value["volumes"][0]["tier"] == "act"
+    assert value["pressure"] is False
+    assert relief.exists()
+    assert len(_history(setup, "relief")) == 1
