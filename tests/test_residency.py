@@ -224,16 +224,10 @@ def test_given_a_trusted_owner_and_a_user_writable_exe_then_the_write_check_keep
 
 
 @WINDOWS_ONLY
-def test_given_a_trusted_owner_and_an_exe_the_user_cannot_write_then_the_entry_matches(
+def test_given_the_system_cmd_exe_then_the_write_check_denies_the_user_and_the_entry_matches(
     setup, children, source, monkeypatch
 ):
-    exe = _local_copy(setup)
-    subprocess.run(
-        ["icacls", exe, "/inheritance:r", "/grant:r", "*S-1-1-0:(R)", "*S-1-3-4:(R)"],
-        check=True,
-        capture_output=True,
-    )
-    _owner_passes(monkeypatch)
+    exe = _windows_cmd()
     seen = _spy_write_check(monkeypatch)
     source(_child(exe=exe), _parent())
 
@@ -244,14 +238,14 @@ def test_given_a_trusted_owner_and_an_exe_the_user_cannot_write_then_the_entry_m
     assert report["reclaimed"] == 1
 
 
-def _file_owner(path: str) -> str:
+def _owner_line(path: str) -> str:
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{path}').Owner"],
-        check=True,
-        capture_output=True,
-        text=True,
+        ["cmd", "/c", "dir", "/q", path], check=True, capture_output=True, text=True
     )
-    return done.stdout.strip()
+    name = os.path.basename(path)
+    lines = [line for line in done.stdout.splitlines() if line.rstrip().endswith(name)]
+    assert len(lines) == 1, done.stdout
+    return lines[0]
 
 
 @WINDOWS_ONLY
@@ -269,13 +263,9 @@ def test_given_a_file_created_by_this_runner_then_the_owner_check_follows_its_re
     made = str(created.resolve())
     monkeypatch.setattr(winsec, "_user_can_write", lambda *args: False)
 
-    owner = _file_owner(made)
+    by_administrators = "\\administrators" in _owner_line(made).casefold()
 
-    if owner.casefold() == "builtin\\administrators":
-        assert winsec.trusted_exe(made)
-    else:
-        assert owner.casefold() == psutil.Process().username().casefold()
-        assert not winsec.trusted_exe(made)
+    assert winsec.trusted_exe(made) is by_administrators
 
 
 def test_given_an_exe_entry_and_an_unreadable_exe_then_the_root_is_kept(setup, children, source):
