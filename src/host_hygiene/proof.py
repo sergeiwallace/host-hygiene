@@ -653,8 +653,20 @@ def tree_entries(path: Path, limit: int) -> list[Path] | None:
     return found
 
 
+def _candidate_files(path: Path, limit: int) -> list[Path] | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if real_dir(info):
+        return tree_files(path, limit)
+    if stat.S_ISREG(info.st_mode) and not is_reparse(info):
+        return [Path(path)]
+    return None
+
+
 def flock_state(path: Path) -> FlockState:
-    files = tree_files(path, FLOCK_FILE_LIMIT)
+    files = _candidate_files(path, FLOCK_FILE_LIMIT)
     if files is None:
         return "unknown"
     if sys.platform == "win32":
@@ -670,6 +682,8 @@ def flock_state(path: Path) -> FlockState:
             return "unknown"
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                if os.fspath(file) == os.fspath(path):
+                    return "unknown"
                 continue
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -846,7 +860,7 @@ if sys.platform == "win32":
         return "none"
 
     def _restart_manager_holders(path: Path) -> tuple[int, ...] | None:
-        files = tree_files(path, RESIDENCY_FILE_LIMIT)
+        files = _candidate_files(path, RESIDENCY_FILE_LIMIT)
         if files is None:
             return None
         if not files:

@@ -8,6 +8,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,10 +107,22 @@ def _brokered(candidate: ProcessCandidate) -> bool:
     return isinstance(record.get("broker_ref"), dict) and candidate.fence is not None
 
 
+def bounded_timeout(configured: float, deadline: float | None) -> tuple[float, bool] | None:
+    if deadline is None:
+        return configured, False
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    if left < configured:
+        return left, True
+    return configured, False
+
+
 def _terminate_broker(
     candidate: ProcessCandidate,
     reprove: Callable[[], ProofResult],
     broker: Sequence[str],
+    timeout: float,
 ) -> Outcome:
     target = f"pid:{candidate.pid}"
     proof = reprove()
@@ -119,7 +132,7 @@ def _terminate_broker(
         return Outcome(target, refused("identity", "root-changed"), "kept")
     result = run_command(
         broker,
-        timeout=BROKER_TIMEOUT_SECONDS,
+        timeout=timeout,
         stdin_text=json.dumps(broker_request(candidate), sort_keys=True),
     )
     if result.returncode != 0:
@@ -206,6 +219,7 @@ def terminate(
     term_seconds: float,
     broker: Sequence[str] = (),
     platform: str | None = None,
+    broker_timeout: float = BROKER_TIMEOUT_SECONDS,
 ) -> Outcome:
     target = f"pid:{candidate.pid}"
     proof = reprove()
@@ -220,7 +234,7 @@ def terminate(
         return _terminate_pidfd(candidate, reprove, term_seconds)
     if route == "handle":
         return _terminate_handle(candidate, reprove, term_seconds)
-    return _terminate_broker(candidate, reprove, broker)
+    return _terminate_broker(candidate, reprove, broker, broker_timeout)
 
 
 @dataclass(frozen=True)

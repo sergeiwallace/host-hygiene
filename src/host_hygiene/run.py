@@ -60,6 +60,7 @@ class PassResult:
     visibility: dict[str, Any] | None = None
     pressure: bool = False
     residency_unknown: dict[str, Any] | None = None
+    event_deadline: bool = False
 
     @property
     def exit_code(self) -> int:
@@ -79,6 +80,7 @@ class PassResult:
             "visibility": self.visibility,
             "pressure": self.pressure,
             "residency_unknown": self.residency_unknown,
+            "event_deadline": self.event_deadline,
         }
 
 
@@ -212,7 +214,11 @@ def _path_class(
         else:
             report.record(Outcome(str(candidate.path), proof, "kept"))
             done.add(str(candidate.path))
-    vetoed = delete.veto([str(c.path) for c in proved], ctx.config.package.delete_veto)
+    vetoed = delete.veto(
+        [str(c.path) for c in proved],
+        ctx.config.package.delete_veto,
+        deadline=ctx.command_deadline(),
+    )
     for position, candidate in enumerate(proved):
         if ctx.expired():
             _deferred(ctx, report, len(proved) - position)
@@ -229,10 +235,18 @@ def _path_class(
     return None
 
 
+def _broker_timed_out(outcome: Outcome) -> bool:
+    return outcome.action == "kept" and (outcome.proof.stage, outcome.proof.reason) == (
+        "signal",
+        "timeout",
+    )
+
+
 def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassReport, apply: bool):
     found_all = list(engine.candidates(ctx))
     for position, candidate in enumerate(found_all):
-        if ctx.expired():
+        budget = None if ctx.expired() else ctx.command_timeout(process.BROKER_TIMEOUT_SECONDS)
+        if budget is None:
             _deferred(ctx, report, len(found_all) - position)
             return
 
@@ -245,7 +259,11 @@ def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassRepo
             apply=apply,
             term_seconds=engine.klass.term_seconds,
             broker=ctx.config.package.signal_broker,
+            broker_timeout=budget[0],
         )
+        if budget[1] and _broker_timed_out(outcome):
+            _deferred(ctx, report, len(found_all) - position)
+            return
         if outcome.reclaimed:
             ctx.processes_changed()
         report.record(outcome)
@@ -270,10 +288,15 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     return report, resume
 
 
-def _pre_run(config: Config, trigger: str) -> tuple[str, str]:
+def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str, str]:
     if not config.package.pre_run or trigger == "pressure":
         return "", ""
-    result = process.run_command(config.package.pre_run, timeout=PRE_RUN_TIMEOUT_SECONDS)
+    budget = process.bounded_timeout(PRE_RUN_TIMEOUT_SECONDS, deadline)
+    if budget is None:
+        return "deferred", "pre-run-not-started"
+    result = process.run_command(config.package.pre_run, timeout=budget[0])
+    if budget[1] and result.reason == "timeout":
+        return "deferred", "pre-run-event-deadline"
     if result.returncode == 0:
         return "", ""
     if result.returncode == HELD_EXIT:
@@ -291,6 +314,23 @@ def record(config: Config, result: PassResult) -> PassResult:
     return result
 
 
+def _hold_at(
+    config: Config,
+    pass_name: str,
+    cursor: Cursor,
+    result: PassResult,
+    index: int,
+    after: str | None,
+    unstarted: list[str],
+) -> None:
+    if result.outcome != "failing":
+        result.outcome = "partial-deferred"
+    if not cursor.problem:
+        state.write_json(cursor_path(config, pass_name), {"class_index": index, "after": after})
+    for rest in unstarted:
+        result.classes.append({"class": rest, "status": "deferred"})
+
+
 def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
     cursor = load_cursor(config, pass_name)
     if cursor.problem:
@@ -301,26 +341,19 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
     for index in range(start, len(names)):
         name = names[index]
         if ctx.expired():
-            result.classes.append({"class": name, "status": "deferred"})
-            continue
+            resume = after if index == start else None
+            _hold_at(config, pass_name, cursor, result, index, resume, names[index:])
+            return
         report, resume = _run_class(name, ctx, after if index == start else None)
         result.classes.append(report.as_json())
         if report.status == "failing":
             result.outcome = "failing"
             result.reason = result.reason or f"{name}:{report.reason}"
-        if report.status == "deferred" and result.outcome != "failing":
-            result.outcome = "partial-deferred"
-        if report.status == "deferred" or (ctx.expired() and index + 1 < len(names)):
-            next_index = index if report.status == "deferred" else index + 1
-            if result.outcome != "failing":
-                result.outcome = "partial-deferred"
-            if not cursor.problem:
-                state.write_json(
-                    cursor_path(config, pass_name),
-                    {"class_index": next_index, "after": resume if next_index == index else None},
-                )
-            for rest in names[index + 1 :]:
-                result.classes.append({"class": rest, "status": "deferred"})
+        if report.status == "deferred":
+            _hold_at(config, pass_name, cursor, result, index, resume, names[index + 1 :])
+            return
+        if ctx.expired() and index + 1 < len(names):
+            _hold_at(config, pass_name, cursor, result, index + 1, None, names[index + 1 :])
             return
     if not cursor.problem:
         state.write_json(cursor_path(config, pass_name), {})
@@ -361,6 +394,10 @@ def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: P
         result.outcome = "partial-deferred"
 
 
+def _any_deferred(result: PassResult) -> bool:
+    return any(row.get("status") == "deferred" for row in result.classes)
+
+
 def _residency_unknown(result: PassResult) -> bool:
     return any(
         key.startswith("residency/unreadable")
@@ -375,10 +412,16 @@ def _locked_pass(
     result: PassResult,
     visibility: Visibility | None,
     deadline: float,
+    event_bound: bool,
 ) -> PassResult:
-    outcome, reason = _pre_run(config, result.trigger)
+    event_deadline = deadline if event_bound else None
+    outcome, reason = _pre_run(config, result.trigger, event_deadline)
     if outcome == "failing":
         result.outcome, result.reason = outcome, reason
+        return record(config, result)
+    if outcome == "deferred":
+        result.outcome, result.reason = "partial-deferred", reason
+        result.event_deadline = True
         return record(config, result)
     now = time.time()
     measured = _measure(config, now)
@@ -391,9 +434,19 @@ def _locked_pass(
     seen = visibility if visibility is not None else _proof.scan_visibility()
     result.visibility = seen.as_json()
     dead_since = DeadSince.load(config.package.state_dir)
-    ctx = RunContext(config, now, seen, result.dry_run, dead_since, measured.readings, deadline)
+    ctx = RunContext(
+        config,
+        now,
+        seen,
+        result.dry_run,
+        dead_since,
+        measured.readings,
+        deadline,
+        event_bound=event_bound,
+    )
     _classes(config, pass_name, ctx, result)
     _purge_quarantine(config, pass_name, ctx, result)
+    result.event_deadline = event_bound and _any_deferred(result)
     if ctx.unreadable and _residency_unknown(result):
         result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
     dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
@@ -409,6 +462,7 @@ def run_pass(
     deadline: float | None = None,
     visibility: Visibility | None = None,
     follow_pressure: bool = True,
+    event_bound: bool = False,
 ) -> PassResult:
     if pass_name not in config.passes:
         raise KeyError(pass_name)
@@ -420,7 +474,7 @@ def run_pass(
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
-        _locked_pass(config, pass_name, result, visibility, deadline)
+        _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
     if follow_pressure and not dry_run and result.pressure and trigger != "pressure":
         from host_hygiene import trigger as events
 

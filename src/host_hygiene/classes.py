@@ -44,6 +44,7 @@ DEAD_SINCE_KEEP_SECONDS = 7 * 86400
 OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
+EVENT_DEADLINE = "event-deadline"
 
 
 @dataclass
@@ -131,9 +132,16 @@ class RunContext:
     _snapshot: ResidencySnapshot | None = None
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
+    event_bound: bool = False
 
     def expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def command_deadline(self) -> float | None:
+        return self.deadline if self.event_bound else None
+
+    def command_timeout(self, configured: float) -> tuple[float, bool] | None:
+        return process.bounded_timeout(configured, self.command_deadline())
 
     def snapshot(self) -> ResidencySnapshot:
         if self._snapshot is None:
@@ -605,13 +613,24 @@ class ToolCommandClass:
         if ctx.dry_run or not ctx.config.class_apply(self.klass):
             report.status = "skipped-dry-run"
             return report
-        result = process.run_command(argv, timeout=self.klass.timeout_seconds)
+        budget = ctx.command_timeout(self.klass.timeout_seconds)
+        if budget is None:
+            return _cut(report)
+        result = process.run_command(argv, timeout=budget[0])
         report.command.update({"exit": result.returncode, "reason": result.reason})
+        if budget[1] and result.reason == "timeout":
+            return _cut(report)
         if result.returncode != 0:
             report.status = "failing"
             report.reason = result.reason or f"exit-{result.returncode}"
             report.command["stderr"] = result.stderr_excerpt
         return report
+
+
+def _cut(report: ClassReport) -> ClassReport:
+    report.status = "deferred"
+    report.reason = EVENT_DEADLINE
+    return report
 
 
 COMMAND_RESULT_KEYS = {"reclaimed": int, "bytes_freed": int, "refused": int, "errors": list}
@@ -627,8 +646,14 @@ class CommandClass:
         argv = list(self.klass.run)
         if ctx.dry_run or not ctx.config.class_apply(self.klass):
             argv.append("--dry-run")
-        result = process.run_command(argv, timeout=self.klass.timeout_seconds)
-        report.command = {"argv": argv, "exit": result.returncode, "reason": result.reason}
+        report.command = {"argv": argv}
+        budget = ctx.command_timeout(self.klass.timeout_seconds)
+        if budget is None:
+            return _cut(report)
+        result = process.run_command(argv, timeout=budget[0])
+        report.command.update({"exit": result.returncode, "reason": result.reason})
+        if budget[1] and result.reason == "timeout":
+            return _cut(report)
         parsed: Any = None
         if result.returncode == 0:
             try:

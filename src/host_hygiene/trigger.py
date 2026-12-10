@@ -23,6 +23,9 @@ MAX_CLAIM_ROUNDS = 3
 KIND = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _SLUG = re.compile(r"[^a-z0-9-]+")
 
+INSTALL = "install"
+HOOK_DUE = "hook-due"
+
 EXIT_OK = 0
 EXIT_NOT_QUEUED = 1
 EXIT_REFUSED = 2
@@ -200,8 +203,10 @@ def _move(source: Path, target: Path) -> bool:
 
 
 def _due(config: Config, kinds: set[str], ran: set[str], now: float) -> list[tuple[str, str]]:
-    due = [(name, "deferred") for name in read_deferred(config) if name in config.passes]
-    hook = state.backend(config) == "hook"
+    install = INSTALL in kinds
+    deferred = [] if install else read_deferred(config)
+    due = [(name, "deferred") for name in deferred if name in config.passes]
+    hook = state.backend(config) == "hook" and not install
     for item in config.passes.values():
         if item.name in ran or any(name == item.name for name, _ in due):
             continue
@@ -209,7 +214,7 @@ def _due(config: Config, kinds: set[str], ran: set[str], now: float) -> list[tup
         if matched:
             due.append((item.name, matched[0]))
         elif hook and health.overdue(config, item, now):
-            due.append((item.name, "hook-due"))
+            due.append((item.name, HOOK_DUE))
     return due
 
 
@@ -247,7 +252,9 @@ def _run_due(
             _defer(config, name, kind)
             results.append({"pass": name, "outcome": "deferred", "trigger": kind})
             continue
-        result = run_pass(config, name, trigger=kind, deadline=deadline)
+        result = run_pass(
+            config, name, trigger=kind, deadline=deadline, event_bound=kind != HOOK_DUE
+        )
         if result.outcome != "skipped-busy":
             _ran(config, name)
         results.append({"pass": name, "outcome": result.outcome, "trigger": kind})

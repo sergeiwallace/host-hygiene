@@ -159,7 +159,7 @@ def test_given_an_expired_event_budget_then_later_passes_are_deferred_and_run_ne
     result = trigger.on_event("session-end", config=config, pid=os.getpid())
 
     outcomes = {p["pass"]: p["outcome"] for p in result.passes}
-    assert outcomes == {"first": "completed", "second": "deferred"}
+    assert outcomes == {"first": "partial-deferred", "second": "deferred"}
     assert _runs(setup, "later") == 0
     deferred = history.recent("pass-second", root=setup.state / "history").records
     assert [r["outcome"] for r in deferred] == ["deferred"]
