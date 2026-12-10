@@ -142,6 +142,7 @@ def test_given_two_exit_events_then_one_drain_waits_and_reaps_both_roots(setup, 
     deadline = time.monotonic() + 5 * TIME_SCALE
     while not _claimed(setup) and time.monotonic() < deadline:
         time.sleep(0.02)
+    time.sleep(GRACE / 2)
 
     code, value, _ = _event(capsys, setup, second.pid)
     first_still_draining = worker.is_alive()
