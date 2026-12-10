@@ -159,13 +159,16 @@ def _longest_grace(config: Config) -> float:
     return max((klass.grace_seconds for klass in owners), default=0.0)
 
 
-def _wait_for_grace(items: list[dict], longest: float, deadline: float) -> None:
+def _wait_for_grace(items: list[dict], allowance: float) -> float:
     readies = [r for r in (_ready(item) for item in items) if r is not None]
     if not readies:
-        return
-    delay = min(max(readies) - time.time(), longest, deadline - time.monotonic())
-    if delay > 0:
-        time.sleep(delay)
+        return 0.0
+    delay = min(max(readies) - time.time(), allowance)
+    if delay <= 0:
+        return 0.0
+    started = time.monotonic()
+    time.sleep(delay)
+    return time.monotonic() - started
 
 
 def _claim(root: Path, dirs: dict[str, Path]) -> list[dict]:
@@ -256,14 +259,16 @@ def drain(config: Config, *, budget: float, now: float | None = None) -> tuple[s
         if not held:
             return "worker-busy", results
         longest = _longest_grace(config)
-        deadline = time.monotonic() + longest + budget
+        started = time.monotonic()
+        waited = 0.0
         for _ in range(MAX_CLAIM_ROUNDS):
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= started + waited + budget:
                 break
             items = _claim(root, dirs)
             if not items:
                 break
-            _wait_for_grace(items, longest, deadline)
+            waited += _wait_for_grace(items, max(0.0, longest - waited))
+            deadline = started + waited + budget
             kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
             ran: set[str] = set()
             due = _due(config, kinds, ran, time.time() if now is None else now)
