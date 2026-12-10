@@ -10,18 +10,21 @@ delete_veto = []
 scheduler = "native"
 pre_run = []
 # A process whose open files and cwd cannot be read keeps every root, because it might hold a
-# file in one. Each entry here is a declared trust that the matching process holds no file in a
-# reap root; measure the processes `status` names on this host before adding one.
-#   { exe = "/usr/sbin/example-daemon" }     its executable resolves to this path, owned by
-#                                             root (Windows: SYSTEM, Administrators or
-#                                             TrustedInstaller) and not writable by you
-#   { exe_prefix = "/usr/libexec/" }         its executable is under this root-owned,
-#                                             read-only tree (Linux, macOS; SIP on macOS)
+# file in one. Each entry declares that the named executable never holds files under a reap
+# root, and a matching process is then ignored for every root. List only what this host's own
+# `status` output names.
+#   { exe = "/usr/sbin/example-daemon" }     its executable resolves to exactly this path,
+#                                             owned by root (Windows: SYSTEM, Administrators
+#                                             or TrustedInstaller), not writable by you, and
+#                                             on macOS SIP-restricted
 #   { name = "sshd", root_parent = "sshd" }  its parent is an older root-owned sshd (Linux, macOS)
-# macOS examples:
-#   { exe_prefix = "/System/" },
-#   { exe_prefix = "/usr/libexec/" },
-#   { exe_prefix = "/usr/bin/" },
+# macOS examples, exact paths:
+#   { exe = "/usr/bin/login" },
+#   { exe = "/usr/libexec/lsd" },
+#   { exe = "/usr/libexec/UserEventAgent" },
+#   { exe = "/usr/libexec/nsurlsessiond" },
+#   { exe = "/usr/libexec/knowledge-agent" },
+#   { exe = "/usr/libexec/routined" },
 # Windows example, OS executables under the Windows directory:
 #   { exe = "C:/Windows/System32/svchost.exe" },
 #   { exe = "C:/Windows/System32/conhost.exe" },

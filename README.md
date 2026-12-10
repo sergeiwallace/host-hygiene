@@ -194,24 +194,23 @@ process's pid, name and executable (or `unreadable`), up to 20 with a count of t
 pointer to `residency_unreadable_allow`.
 
 `[package] residency_unreadable_allow` lets you declare that a specific unreadable process
-holds no file in a reap root. Each entry is such a declared trust: measure the processes
-`status` names on the host first, and add only those you have checked. The default is empty,
-and an entry takes one of three forms:
+holds no file in a reap root. Each entry declares that its executable never holds files
+under a reap root, and a matching process is then ignored for every root. Measure the
+processes `status` names on the host first, and list only those you have checked, each by
+exact path. An OS update that adds a new agent does not get trusted silently: it shows up in
+`status` as a named unreadable process until you add it. The default is empty, and an entry
+takes one of two forms:
 
 ```toml
 residency_unreadable_allow = [
-  { exe = "/usr/sbin/example-daemon" },
-  { exe_prefix = "/usr/libexec/" },
+  { exe = "/usr/libexec/lsd" },
   { name = "sshd", root_parent = "sshd" },
 ]
 ```
 
 - `exe` matches when the process's executable resolves to exactly that path, and the path is
-  owned by root and not writable by the running user. An unreadable executable never matches.
-- `exe_prefix` matches when the resolved executable is strictly under the prefix, the
-  executable and every directory from the prefix down to it are root-owned and not writable
-  by the running user, and, on macOS, the executable carries the SIP `restricted` flag. The
-  prefix must be absolute and end with a separator, and may not be `/`.
+  owned by root and not writable by the running user (on macOS also SIP-restricted). An
+  unreadable executable never matches.
 - `name` with `root_parent` matches when the process has that name and its parent (never pid
   1) runs as root, has the `root_parent` name, and started before the process, read from the
   same process table. This form exists because a non-dumpable process hides its executable
@@ -220,11 +219,14 @@ residency_unreadable_allow = [
 A bare name, a `name` without `root_parent`, or any other key fails `config check`. Each OS
 has its own rule:
 
-- Linux: all three forms. `exe_prefix` checks ownership and write access, with no flag check.
-- macOS: all three forms. `exe_prefix` also requires the SIP `restricted` flag.
+- Linux: both forms. `exe` needs a root-owned file the user cannot write.
+- macOS: both forms. `exe` also needs the SIP `restricted` flag on the file.
 - Windows: only `exe`. The file must be owned by SYSTEM, Administrators or TrustedInstaller,
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
-  the entry. `exe_prefix` and `name`/`root_parent` fail `config check`.
+  the entry. `name`/`root_parent` fails `config check`.
+
+There is no directory-wide form: a trusted tree would also cover binaries nobody reviewed, such
+as a setuid tool started from inside an owner root.
 
 The allow list never applies to `owner-process` signalling: a process whose environment cannot
 be read is always kept.
