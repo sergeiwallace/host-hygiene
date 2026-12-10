@@ -28,6 +28,10 @@ Residency = Literal["none", "resident", "unknown"]
 FlockState = Literal["none", "held", "unknown"]
 
 
+class SharingViolation(PermissionError):
+    pass
+
+
 class Verdict(Enum):
     PROVED = "proved"
     REFUSED = "refused"
@@ -673,6 +677,8 @@ if sys.platform == "win32":
             code = ctypes.get_last_error()
             if code in _ERROR_FILE_NOT_FOUND:
                 raise FileNotFoundError(errno.ENOENT, "not found", path)
+            if code == _ERROR_SHARING_VIOLATION:
+                raise SharingViolation(errno.EACCES, "sharing-violation", path)
             raise PermissionError(errno.EACCES, f"winerror-{code}", path)
         return handle
 

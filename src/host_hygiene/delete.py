@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from host_hygiene.proof import (
     Identity,
     Outcome,
     ProofResult,
+    SharingViolation,
     Verdict,
     identity_of,
     path_identity,
@@ -23,6 +25,8 @@ from host_hygiene.proof import (
 )
 
 QUARANTINE_DIR = ".host-hygiene-quarantine"
+QUARANTINE_MODE = 0o700
+SHARING_RETRY_SECONDS = 0.2
 VETO_BATCH = 200
 VETO_TIMEOUT_SECONDS = 60.0
 CHANGED = "changed-after-proof"
@@ -32,7 +36,12 @@ _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
 if sys.platform == "win32":
     import ctypes
 
-    from host_hygiene.proof import _file_kernel32, _handle_identity, _open_entry
+    from host_hygiene.proof import (
+        _ByHandleFileInformation,
+        _file_kernel32,
+        _handle_identity,
+        _open_entry,
+    )
 
     _DELETE = 0x00010000
     _FILE_READ_ATTRIBUTES = 0x0080
@@ -47,13 +56,46 @@ if sys.platform == "win32":
     class _DispositionInfoEx(ctypes.Structure):
         _fields_ = [("Flags", ctypes.c_ulong)]
 
+    class _BasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("CreationTime", ctypes.c_longlong),
+            ("LastAccessTime", ctypes.c_longlong),
+            ("LastWriteTime", ctypes.c_longlong),
+            ("ChangeTime", ctypes.c_longlong),
+            ("FileAttributes", ctypes.c_ulong),
+        ]
+
+    _FILE_BASIC_INFO = 0
+    _ATTRIBUTE_READONLY = 0x1
+    _ATTRIBUTE_NORMAL = 0x80
+
+    def _open_for_delete(kernel32, path: str):
+        access = _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES
+        try:
+            return _open_entry(kernel32, path, access)
+        except SharingViolation:
+            time.sleep(SHARING_RETRY_SECONDS)
+            return _open_entry(kernel32, path, access)
+
+    def _clear_readonly(kernel32, handle) -> None:
+        info = _ByHandleFileInformation()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            return
+        if not info.dwFileAttributes & _ATTRIBUTE_READONLY:
+            return
+        attributes = info.dwFileAttributes & ~_ATTRIBUTE_READONLY
+        basic = _BasicInfo(0, 0, 0, 0, attributes or _ATTRIBUTE_NORMAL)
+        kernel32.SetFileInformationByHandle(
+            handle, _FILE_BASIC_INFO, ctypes.byref(basic), ctypes.sizeof(basic)
+        )
+
     def _delete_by_handle(path: str, expected: Identity) -> None:
         kernel32 = _file_kernel32()
-        access = _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES
-        handle = _open_entry(kernel32, path, access)
+        handle = _open_for_delete(kernel32, path)
         try:
             if _handle_identity(kernel32, handle) != expected:
                 raise _Changed()
+            _clear_readonly(kernel32, handle)
             set_info = kernel32.SetFileInformationByHandle
             extended = _DispositionInfoEx(_DISPOSITION_FLAGS)
             size = ctypes.sizeof(extended)
@@ -296,11 +338,15 @@ def _remove(tree, parent, name: str, manifest: frozenset[Identity], device: int)
 def _open_quarantine(tree, real_root: str, device: int):
     directory = os.path.join(real_root, QUARANTINE_DIR)
     try:
-        os.mkdir(directory, 0o700)
+        os.mkdir(directory, QUARANTINE_MODE)
     except FileExistsError:
         pass
     info = os.lstat(directory)
     if not _is_dir(info) or info.st_dev != device:
+        raise _Changed("quarantine-unusable")
+    if hasattr(os, "getuid") and (
+        info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != QUARANTINE_MODE
+    ):
         raise _Changed("quarantine-unusable")
     expected = path_identity(directory)
     ref = tree.open_path(directory)
@@ -365,6 +411,8 @@ def reclaim(
         return _kept(target, "identity", "vanished")
     except RecursionError:
         return _kept(target, "remove", "too-deep")
+    except SharingViolation:
+        return _kept(target, "remove", "sharing-violation")
     except OSError as error:
         reason = f"os-{getattr(error, 'winerror', None) or error.errno}"
         return Outcome(target, ProofResult(Verdict.ERROR, "remove", reason), "error")
