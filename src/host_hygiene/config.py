@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -221,7 +223,21 @@ def default_path() -> Path:
     return Path(platformdirs.user_config_dir("host-hygiene", appauthor=False)) / "host-hygiene.toml"
 
 
-ALLOW_FORMS = '{ exe = "/abs/path" } or { name = "x", root_parent = "y" }'
+ALLOW_FORMS = (
+    '{ exe = "/abs/path" }, { exe_prefix = "/abs/dir/" } or { name = "x", root_parent = "y" }'
+)
+
+
+def _prefix_problem(prefix: str, platform: str) -> str:
+    if platform == "windows":
+        return "the exe_prefix form is not supported on Windows"
+    if not os.path.isabs(prefix):
+        return "exe_prefix must be an absolute path"
+    if not prefix.endswith(("/", os.sep)):
+        return "exe_prefix must end with a path separator"
+    if os.path.normpath(prefix) in ("/", os.sep):
+        return "exe_prefix may not be the filesystem root"
+    return ""
 
 
 def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, ...]:
@@ -239,12 +255,18 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
         if not all(isinstance(v, str) and v.strip() for v in item.values()):
             check.add(f"{at}: every value must be a non-empty string")
         elif keys == {"exe"}:
-            if platform == "windows":
-                check.add(f"{at}: the exe form is not supported on Windows")
-            elif not os.path.isabs(item["exe"]):
+            flavour = ntpath if platform == "windows" else posixpath
+            if not flavour.isabs(item["exe"]):
                 check.add(f"{at}: exe must be an absolute path")
             else:
                 entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
+        elif keys == {"exe_prefix"}:
+            problem = _prefix_problem(item["exe_prefix"], platform)
+            if problem:
+                check.add(f"{at}: {problem}")
+            else:
+                prefix = os.path.normpath(item["exe_prefix"]) + os.sep
+                entries.append(AllowEntry(exe_prefix=prefix))
         elif keys == {"name", "root_parent"}:
             if platform == "windows":
                 check.add(f"{at}: the name and root_parent form is POSIX only")
