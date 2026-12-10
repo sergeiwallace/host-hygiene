@@ -11,7 +11,7 @@ import psutil
 from conftest import TIME_SCALE, cli_json, dead_owner_root
 
 from host_hygiene import delete, health, history, run, trigger
-from host_hygiene.run import cursor_path, run_pass
+from host_hygiene.run import cursor_path
 
 BUDGET = 1.0 * TIME_SCALE
 MARGIN = 1.0 * TIME_SCALE
@@ -219,9 +219,7 @@ def test_given_a_command_past_its_own_timeout_then_it_fails_and_an_event_cut_def
     assert event["event_deadline"] is True
 
 
-def test_given_event_deadline_records_between_failing_runs_then_status_stays_failing(
-    setup, capsys
-):
+def test_given_event_deadline_records_between_failing_runs_then_status_stays_failing(setup, capsys):
     _timeout_config(setup)
     config = setup.load()
 

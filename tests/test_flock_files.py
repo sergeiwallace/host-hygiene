@@ -75,9 +75,7 @@ def test_given_an_old_file_locked_by_a_live_child_when_a_pass_runs_then_it_is_ke
 
 
 @POSIX
-def test_given_an_old_unix_socket_and_fifo_when_a_pass_runs_then_both_are_kept(
-    setup, monkeypatch
-):
+def test_given_an_old_unix_socket_and_fifo_when_a_pass_runs_then_both_are_kept(setup, monkeypatch):
     setup.write(ALL_PROOFS)
     monkeypatch.chdir(setup.root)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
