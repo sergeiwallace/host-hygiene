@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sys
+import time
+import types
 
 from conftest import cli_json, run_cli
 
-from host_hygiene import owner
+from host_hygiene import classes, owner
 
 MIB = 1024 * 1024
 
@@ -154,8 +157,13 @@ def test_given_a_dry_run_over_budget_then_it_reports_the_root_and_sends_no_notic
 
 
 def test_given_a_scan_bound_that_runs_out_when_already_over_then_the_reading_is_partial(
-    setup, children, capsys
+    setup, children, capsys, monkeypatch
 ):
+    ticks = itertools.count()
+    real = time.monotonic
+    monkeypatch.setattr(
+        classes, "time", types.SimpleNamespace(monotonic=lambda: real() + next(ticks) * 0.01)
+    )
     _config(setup, scan="live_budget_scan_seconds = 0.000001")
     session = children.start()
     root = owner.create_root(setup.root, label="session", pid=session.pid, producer="test")
