@@ -416,7 +416,7 @@ def _view(process: psutil.Process) -> _ProcessView:
     if sys.platform.startswith("linux"):
         try:
             view.paths.extend(_maps_linux(process.pid))
-        except FileNotFoundError as error:
+        except (FileNotFoundError, ProcessLookupError) as error:
             raise psutil.NoSuchProcess(process.pid) from error
         except PermissionError as error:
             raise psutil.AccessDenied(process.pid) from error
