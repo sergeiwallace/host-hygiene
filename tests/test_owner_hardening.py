@@ -213,12 +213,22 @@ def test_given_a_record_exactly_at_the_cap_then_it_is_written_and_read_and_one_b
 ):
     sleeper = children.start()
     monkeypatch.setattr(owner, "time", types.SimpleNamespace(time=lambda: 1700000000.25))
+    encode = owner._encode
+    counted: list[int] = []
+
+    def counting(record):
+        data = encode(record)
+        counted.append(len(data))
+        return data
+
+    monkeypatch.setattr(owner, "_encode", counting)
     probe_root = tmp_path / "probe"
     probe_root.mkdir()
     owner.write_record(
         probe_root, pid=sleeper.pid, label="t", producer="test", broker_ref={"pad": ""}
     )
-    pad = RECORD_LIMIT - (probe_root / owner.OWNER_FILE).stat().st_size
+    assert (probe_root / owner.OWNER_FILE).stat().st_size == counted[-1]
+    pad = RECORD_LIMIT - counted[-1]
     at_cap = tmp_path / "at-cap"
     at_cap.mkdir()
     over = tmp_path / "over"
@@ -227,13 +237,15 @@ def test_given_a_record_exactly_at_the_cap_then_it_is_written_and_read_and_one_b
     owner.write_record(
         at_cap, pid=sleeper.pid, label="t", producer="test", broker_ref={"pad": "x" * pad}
     )
+    assert counted[-1] == RECORD_LIMIT
+    assert (at_cap / owner.OWNER_FILE).stat().st_size == counted[-1]
+    assert owner.read_record(at_cap).broker_ref == {"pad": "x" * pad}
+
     with pytest.raises(owner.OwnerError):
         owner.write_record(
             over, pid=sleeper.pid, label="t", producer="test", broker_ref={"pad": "x" * (pad + 1)}
         )
-
-    assert (at_cap / owner.OWNER_FILE).stat().st_size == RECORD_LIMIT
-    assert owner.read_record(at_cap).broker_ref == {"pad": "x" * pad}
+    assert counted[-1] == RECORD_LIMIT + 1
     assert list(over.iterdir()) == []
 
 

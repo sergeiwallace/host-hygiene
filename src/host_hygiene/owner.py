@@ -172,6 +172,7 @@ def _encode(record: OwnerRecord) -> bytes:
 def _write_atomic(path: Path, data: bytes) -> None:
     staging = path.with_name(f".{path.name}.{os.getpid()}.staging")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     descriptor = os.open(staging, flags, 0o600)
     try:
         os.write(descriptor, data)
