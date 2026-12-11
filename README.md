@@ -97,6 +97,7 @@ name = "session-scratch"
 kind = "owner-root"         # owner-root | owner-process | age-residue | tool-command | command
 roots = ["tmp"]
 grace_seconds = 60
+nested = false              # owner-root only: also take owner roots one level inside each one
 
 [[pass]]                    # when to run a list of classes
 name = "fast"
@@ -129,7 +130,13 @@ Class kinds:
   recorded `deferred`, for the next event or fast pass. A process that dies with no event (a
   crash, a kill) is reaped by a later fast pass once `grace_seconds` have passed since the pass
   that first read it DEAD. `config check` refuses an `event_budget_seconds` below the largest
-  `term_seconds` of the evented `owner-process` classes plus 30 seconds.
+  `term_seconds` of the evented `owner-process` classes plus 30 seconds. With `nested = true`
+  (new in 0.1.6) the class also takes the owner roots directly inside each top-level owner root,
+  for example a tool's scratch root made inside a session's root, and an exit event matches
+  them the same way. Each nested root needs the same owner, grace, residency, flock and
+  visibility proofs. The containing root is a candidate of its own and is kept while its owner
+  lives, so a dead nested root is removed from inside a live one. Without the key only
+  top-level entries are candidates.
 - `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
   runs as the same user, started after the owner (compared by start token), is still in the
   owner's session, and its `TMPDIR` (`TEMP` or `TMP` on Windows) equals the owner root. A
