@@ -22,6 +22,7 @@ POSIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32", reason="Windows: only the exe form is accepted"
 )
 WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+LINUX_ONLY = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux maps read")
 
 
 class FakeProcess:
@@ -157,6 +158,29 @@ def test_given_a_process_that_vanished_mid_read_then_it_does_not_keep_the_root(
 
     assert not root.exists()
     assert report["reclaimed"] == 1
+
+
+@LINUX_ONLY
+def test_given_a_process_that_exits_during_the_maps_read_then_the_snapshot_skips_it(
+    source, monkeypatch
+):
+    gone, alive = CHILD_PID, CHILD_PID + 1
+    source(
+        ReadableProcess(gone, "gone", uid=_user(), started=1.0),
+        ReadableProcess(alive, "alive", uid=_user(), started=1.0),
+    )
+
+    def maps(pid: int) -> list[str]:
+        if pid == gone:
+            raise ProcessLookupError(3, "No such process")
+        return []
+
+    monkeypatch.setattr(proof, "_maps_linux", maps)
+
+    snapshot = proof.ResidencySnapshot.take()
+
+    assert [view.pid for view in snapshot.views] == [alive]
+    assert snapshot.unreadable == ()
 
 
 def test_given_a_matching_root_owned_exe_entry_then_the_root_is_reaped(setup, children, source):
