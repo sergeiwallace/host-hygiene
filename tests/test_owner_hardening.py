@@ -409,3 +409,40 @@ def test_given_a_root_owned_sticky_base_when_roots_are_created_then_each_succeed
     finally:
         for root in created:
             _remove_root(root)
+
+
+def test_given_a_base_that_is_a_symlink_when_roots_are_created_then_each_lands_in_its_directory(
+    tmp_path, children, capsys
+):
+    base = _symlinked_root(tmp_path)
+    real = tmp_path / "real"
+    sleeper = children.start()
+    config = tmp_path / "host-hygiene.toml"
+    config.write_text(
+        f'[package]\napply = false\nstate_dir = "{toml_path(tmp_path / "state")}"\n\n'
+        f'[[root]]\nname = "tmp"\npath = "{toml_path(base)}"\n',
+        encoding="utf-8",
+    )
+
+    direct = owner.create_root(base, label="linked", pid=sleeper.pid, producer="test")
+    code, out, err = run_cli(
+        capsys,
+        "scratch-root",
+        "--config",
+        str(config),
+        "--label",
+        "linked",
+        "--owner-pid",
+        str(sleeper.pid),
+        "--root",
+        "tmp",
+    )
+
+    assert code == 0, err
+    created = [direct, Path(out.strip())]
+    assert [p.parent for p in created] == [base, base]
+    for root in created:
+        landed = real / root.name
+        assert stat.S_ISDIR(os.lstat(landed).st_mode)
+        assert stat.S_ISREG(os.lstat(landed / owner.OWNER_FILE).st_mode)
+        assert owner.read_record(landed).pid == sleeper.pid
