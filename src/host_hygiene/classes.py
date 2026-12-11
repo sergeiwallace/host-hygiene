@@ -356,6 +356,12 @@ class TreeSize:
     partial: bool
 
 
+def _same_device(info: os.stat_result, top: os.stat_result) -> bool:
+    """Whether a directory entry is on *top*'s device. Windows ``DirEntry.stat`` leaves
+    ``st_dev`` 0, and a mounted volume there is a reparse point ``real_dir`` already skips."""
+    return sys.platform == "win32" or info.st_dev == top.st_dev
+
+
 def tree_size(path: Path, deadline: float) -> TreeSize:
     """Allocated bytes under *path*, by top-level child, on its own device, until *deadline*."""
     try:
@@ -383,7 +389,7 @@ def tree_size(path: Path, deadline: float) -> TreeSize:
             size = allocated_bytes(info)
             total += size
             children[name] = children.get(name, 0) + size
-            if real_dir(info) and info.st_dev == top.st_dev:
+            if real_dir(info) and _same_device(info, top):
                 stack.append((entry.path, name))
         if stack and time.monotonic() >= deadline:
             partial = True
