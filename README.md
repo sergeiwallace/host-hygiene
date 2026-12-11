@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.9"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.10"
 ```
 
 ## Releasing
@@ -94,6 +94,7 @@ signal_keep_exe = []        # executables that are never signalled
 manifest_limit = 50000      # descendants bound at proof time; over it the proof is unknown
 quarantine_grace_seconds = 86400  # quarantine leftovers older than this are purged
 residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
+over_budget_notify = []     # argv sent the pass's over-budget live roots as JSON on stdin
 
 [[volume]]                  # a filesystem to measure for pressure
 name = "tmp"
@@ -116,6 +117,8 @@ kind = "owner-root"         # owner-root | owner-process | age-residue | tool-co
 roots = ["tmp"]
 grace_seconds = 60
 nested = false              # owner-root only: also take owner roots one level inside each one
+live_budget_bytes = 2147483648  # owner-root only, optional: report a live root above this size
+live_budget_scan_seconds = 20   # owner-root only: walk time for all of the class's live roots
 
 [[pass]]                    # when to run a list of classes
 name = "fast"
@@ -155,6 +158,19 @@ Class kinds:
   visibility proofs. The containing root is a candidate of its own and is kept while its owner
   lives, so a dead nested root is removed from inside a live one. Without the key only
   top-level entries are candidates.
+  With `live_budget_bytes` (new in 0.1.10) the class also measures each top-level root whose
+  owner is alive and reports the ones above the budget in the class's `over_budget` list:
+  the path, the owner record (pid, start token, label, producer), the bytes measured, the
+  budget, and the five largest top-level children with their bytes. The walk counts
+  allocated bytes, stays on the root's device and follows no link. All the class's live
+  roots share one `live_budget_scan_seconds` walk per pass, inside the pass deadline; a walk
+  cut short sets `measured_partial` and reports the root only when the bytes counted so far
+  are already over. A live root is never removed for its size: the budget only reports, and
+  only the dead nested roots inside it are reclaimed, by the proofs above. A pass that is not
+  a dry run sends its `over_budget` rows to `[package] over_budget_notify` as one JSON object,
+  `{"pass": NAME, "over_budget": [...]}`, on stdin. The pass result records the send as
+  `over_budget_notice`; a notifier that cannot start, times out or exits non-zero makes the
+  pass `failing`. A profile overlay may retune `live_budget_bytes` per host.
 - `owner-process` ends a leftover process of a dead owner. A process is a candidate only when it
   runs as the same user, started after the owner (compared by start token), is still in the
   owner's session, and its `TMPDIR` (`TEMP` or `TMP` on Windows) equals the owner root. A

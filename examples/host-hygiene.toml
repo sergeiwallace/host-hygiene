@@ -65,6 +65,9 @@ name = "session-scratch"
 kind = "owner-root"
 roots = ["tmp"]
 grace_seconds = 60
+# A live root over this many bytes is reported as over_budget and sent to
+# [package] over_budget_notify; it is never removed for it.
+live_budget_bytes = 2147483648
 
 # Ends processes a dead owner left behind, one proved pid at a time. A process is a
 # candidate only when it runs as the same user, started after the owner (by start token),

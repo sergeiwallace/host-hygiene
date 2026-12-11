@@ -39,6 +39,7 @@ MIN_AGE_FLOOR_SECONDS = 600
 DEFAULT_QUARANTINE_GRACE_SECONDS = 86400.0
 DEFAULT_EVENT_BUDGET_SECONDS = 120.0
 TERM_MARGIN_SECONDS = 30.0
+DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
 DEFAULT_MIN_AGE_SECONDS = 21600
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -59,6 +60,7 @@ PACKAGE_KEYS = {
     "manifest_limit",
     "quarantine_grace_seconds",
     "residency_unreadable_allow",
+    "over_budget_notify",
 }
 VOLUME_KEYS = {"name", "path"}
 ROOT_KEYS = {"name", "path"}
@@ -71,7 +73,16 @@ PRESSURE_KEYS = {
 }
 PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds"}
 CLASS_KEYS = {
-    "owner-root": {"name", "kind", "apply", "roots", "grace_seconds", "nested"},
+    "owner-root": {
+        "name",
+        "kind",
+        "apply",
+        "roots",
+        "grace_seconds",
+        "nested",
+        "live_budget_bytes",
+        "live_budget_scan_seconds",
+    },
     "owner-process": {"name", "kind", "apply", "roots", "grace_seconds", "term_seconds"},
     "age-residue": {
         "name",
@@ -127,6 +138,7 @@ class PackageConfig:
     manifest_limit: int = DEFAULT_MANIFEST_LIMIT
     quarantine_grace_seconds: float = DEFAULT_QUARANTINE_GRACE_SECONDS
     residency_unreadable_allow: tuple[AllowEntry, ...] = ()
+    over_budget_notify: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,6 +173,8 @@ class ClassConfig:
     roots: tuple[str, ...] = ()
     grace_seconds: float = 60.0
     nested: bool = False
+    live_budget_bytes: int | None = None
+    live_budget_scan_seconds: float = DEFAULT_LIVE_BUDGET_SCAN_SECONDS
     term_seconds: float = 10.0
     match: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
@@ -449,6 +463,7 @@ def _package(
         "pre_run",
         "signal_broker",
         "signal_keep_exe",
+        "over_budget_notify",
     ):
         value = table.get(key, [])
         if not _strings(value):
@@ -479,6 +494,7 @@ def _package(
         pre_run=lists["pre_run"],
         signal_broker=lists["signal_broker"],
         signal_keep_exe=lists["signal_keep_exe"],
+        over_budget_notify=lists["over_budget_notify"],
         manifest_limit=limit,
         quarantine_grace_seconds=float(grace),
         residency_unreadable_allow=_allow_entries(
@@ -578,6 +594,21 @@ def _class(
             check.add(f"{where}: nested must be true or false")
             nested = False
         values["nested"] = nested
+        budget = raw.get("live_budget_bytes")
+        if budget is not None and (
+            isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0
+        ):
+            check.add(f"{where}: live_budget_bytes must be a positive integer")
+            budget = None
+        values["live_budget_bytes"] = budget
+        values["live_budget_scan_seconds"] = _seconds(
+            check,
+            raw,
+            "live_budget_scan_seconds",
+            DEFAULT_LIVE_BUDGET_SCAN_SECONDS,
+            where,
+            zero=False,
+        )
     if kind == "owner-process":
         values["term_seconds"] = _seconds(check, raw, "term_seconds", 10.0, where, zero=False)
     if kind == "age-residue":
