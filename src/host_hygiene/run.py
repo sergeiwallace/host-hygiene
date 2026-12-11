@@ -349,6 +349,8 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
         if report.status == "failing":
             result.outcome = "failing"
             result.reason = result.reason or f"{name}:{report.reason}"
+        if report.status == "skipped-busy" and result.outcome != "failing":
+            result.outcome = "partial-deferred"
         if report.status == "deferred":
             _hold_at(config, pass_name, cursor, result, index, resume, names[index + 1 :])
             return

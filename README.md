@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.8"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.9"
 ```
 
 ## Releasing
@@ -170,7 +170,11 @@ Class kinds:
   `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
   `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
   an unknown reading it records `skipped-unknown-reading` and why. `config check` refuses
-  `{shortfall_bytes}` without a `volume` key.
+  `{shortfall_bytes}` without a `volume` key. `busy_output` lists regular expressions for the
+  tool's own report that another process holds what it needs: when the command exits non-zero
+  and its stderr matches one, the class records `skipped-busy` instead of `failing`, the pass
+  goes on to its next class and ends `partial-deferred`, and the next scheduled pass tries
+  again. Any other non-zero exit, a timeout or a command that cannot start is still `failing`.
 - `command` runs an external cleaner that prints a JSON result:
   `{"reclaimed": N, "bytes_freed": N, "refused": N, "errors": []}`.
 
