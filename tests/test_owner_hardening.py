@@ -321,7 +321,7 @@ def test_given_an_owner_pid_of_another_user_when_a_record_is_written_then_it_rai
     tmp_path, children, monkeypatch
 ):
     sleeper = children.start()
-    other = os.getuid() + 1
+    other = os.geteuid() + 1
     monkeypatch.setattr(owner, "process_uid", lambda pid: other)
     root = tmp_path / "root"
     root.mkdir()

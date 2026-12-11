@@ -205,7 +205,7 @@ def _record_for(
     found = probe(pid)
     if found.state is not Liveness.ALIVE or found.start_token is None:
         raise OwnerError(f"pid {pid} is not a live readable process ({found.reason})")
-    if hasattr(os, "getuid") and process_uid(pid) != os.getuid():
+    if hasattr(os, "geteuid") and process_uid(pid) != os.geteuid():
         raise OwnerError(f"pid {pid} is not a process of the current user")
     record = OwnerRecord(
         SCHEMA,
