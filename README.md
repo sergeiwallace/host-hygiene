@@ -27,6 +27,19 @@ uv run host-hygiene --version
 
 Its only runtime dependencies are `psutil` and `platformdirs`.
 
+Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
+
+```sh
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.8"
+```
+
+## Releasing
+
+Bump `version` in `pyproject.toml`, merge it, then push a tag `v` plus that version. The release
+workflow checks that the tag matches the version, runs the whole ci workflow on the tagged
+commit, builds the wheel and sdist with `uv build`, and attaches both to a GitHub Release.
+Nothing is published to a package registry.
+
 ## First run
 
 ```sh
