@@ -71,7 +71,7 @@ PRESSURE_KEYS = {
 }
 PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds"}
 CLASS_KEYS = {
-    "owner-root": {"name", "kind", "apply", "roots", "grace_seconds"},
+    "owner-root": {"name", "kind", "apply", "roots", "grace_seconds", "nested"},
     "owner-process": {"name", "kind", "apply", "roots", "grace_seconds", "term_seconds"},
     "age-residue": {
         "name",
@@ -152,6 +152,7 @@ class ClassConfig:
     apply: bool | None = None
     roots: tuple[str, ...] = ()
     grace_seconds: float = 60.0
+    nested: bool = False
     term_seconds: float = 10.0
     match: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
@@ -562,6 +563,12 @@ def _class(
         values["roots"] = tuple(named)
     if kind in ("owner-root", "owner-process"):
         values["grace_seconds"] = _seconds(check, raw, "grace_seconds", 60.0, where, zero=True)
+    if kind == "owner-root":
+        nested = raw.get("nested", False)
+        if not isinstance(nested, bool):
+            check.add(f"{where}: nested must be true or false")
+            nested = False
+        values["nested"] = nested
     if kind == "owner-process":
         values["term_seconds"] = _seconds(check, raw, "term_seconds", 10.0, where, zero=False)
     if kind == "age-residue":

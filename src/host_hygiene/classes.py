@@ -98,23 +98,22 @@ def record_exit(
         return None
     wait = max(klass.grace_seconds for klass in owners)
     named = None if path is None else os.path.normcase(os.path.abspath(path))
-    roots = sorted({root for klass in owners for root in _root_paths(klass, config)})
+    entries = {
+        entry.path: entry for klass in owners for _, entry in _owner_root_entries(klass, config)
+    }
     dead_since = DeadSince.load(config.package.state_dir)
     ready = None
-    for root in roots:
-        for entry in _entries(root):
-            if not _is_owner_root(entry):
-                continue
-            record = owner.read_record(Path(entry.path))
-            if record is None:
-                continue
-            by_path = named is not None and os.path.normcase(entry.path) == named
-            if not by_path and record.pid != pid:
-                continue
-            if owner.liveness(record) is not owner.Liveness.DEAD:
-                continue
-            since = dead_since.mark(record, instant)
-            ready = max(ready or 0.0, since + wait)
+    for _, entry in sorted(entries.items()):
+        record = owner.read_record(Path(entry.path))
+        if record is None:
+            continue
+        by_path = named is not None and os.path.normcase(entry.path) == named
+        if not by_path and record.pid != pid:
+            continue
+        if owner.liveness(record) is not owner.Liveness.DEAD:
+            continue
+        since = dead_since.mark(record, instant)
+        ready = max(ready or 0.0, since + wait)
     if ready is not None:
         dead_since.save(instant - DEAD_SINCE_KEEP_SECONDS)
     return ready
@@ -238,6 +237,20 @@ def _is_owner_root(entry: os.DirEntry[str]) -> bool:
         return False
 
 
+def _owner_root_entries(
+    klass: ClassConfig, config: Config
+) -> Iterable[tuple[Path, os.DirEntry[str]]]:
+    for root in _root_paths(klass, config):
+        for entry in _entries(root):
+            if not _is_owner_root(entry):
+                continue
+            yield root, entry
+            if klass.nested:
+                for inner in _entries(Path(entry.path)):
+                    if _is_owner_root(inner):
+                        yield root, inner
+
+
 def _owner_dead_past_grace(
     path: Path, klass: ClassConfig, ctx: RunContext
 ) -> tuple[owner.OwnerRecord | None, ProofResult | None]:
@@ -339,10 +352,8 @@ class OwnerRootClass:
         self.name = klass.name
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
-        for root in _root_paths(self.klass, ctx.config):
-            for entry in _entries(root):
-                if _is_owner_root(entry):
-                    yield Candidate(Path(entry.path), root, self.name)
+        for root, entry in _owner_root_entries(self.klass, ctx.config):
+            yield Candidate(Path(entry.path), root, self.name)
 
     def prove(
         self,
