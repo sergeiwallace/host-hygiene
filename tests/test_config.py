@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 import pytest
 from conftest import cli_json, run_cli
 
+from host_hygiene import owner
 from host_hygiene.config import ConfigError, load
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "host-hygiene.toml"
@@ -51,7 +51,7 @@ def test_given_placeholders_when_loaded_then_they_expand_per_os(setup):
 
     config = setup.load()
 
-    assert config.volumes[0].path == Path(tempfile.gettempdir())
+    assert config.volumes[0].path == Path(owner.host_temp_dir())
     assert config.volumes[1].path == Path.home()
 
 

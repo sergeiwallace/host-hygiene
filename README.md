@@ -60,7 +60,12 @@ Every command takes `--config PATH` and `--profile NAME`.
 ## Config schema
 
 The config is TOML. Paths may use `{tmp}` (the platform temp dir), `{home}`, `{state}` (the
-state dir) and any name defined in a `[vars]` table.
+state dir) and any name defined in a `[vars]` table. `{tmp}` is the temp dir from `TMPDIR`
+(`TEMP` or `TMP` on Windows) unless that dir is an owner root or inside one, as a session's
+own temp dir is. Then (changed in 0.1.7) it is the OS's own temp dir, read without the
+environment: `/tmp` on Linux, the per-user `DARWIN_USER_TEMP_DIR` on macOS, and the user's
+`TEMP` from the registry on Windows. A pass run inside a session, by hand or from that
+session's events, so scans the same host temp dir as the scheduled pass.
 
 ```toml
 [package]

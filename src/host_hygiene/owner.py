@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -28,6 +29,7 @@ STARTTIME_FIELD = 19
 STATE_FIELD = 0
 RECORD_LIMIT = 4096
 UID_FIELD = "Uid:"
+DARWIN_USER_TEMP_DIR = 65537
 
 
 class Liveness(Enum):
@@ -252,6 +254,56 @@ def create_root(
     _check_root(root)
     _write_atomic(root / OWNER_FILE, data)
     return root
+
+
+def _in_owner_root(path: Path) -> bool:
+    return any(
+        part.name.startswith(ROOT_PREFIX) and os.path.isfile(part / OWNER_FILE)
+        for part in (path, *path.parents)
+    )
+
+
+def _darwin_user_temp() -> str | None:
+    libc = ctypes.CDLL(None)
+    libc.confstr.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
+    libc.confstr.restype = ctypes.c_size_t
+    size = libc.confstr(DARWIN_USER_TEMP_DIR, None, 0)
+    if size == 0:
+        return None
+    buffer = ctypes.create_string_buffer(size)
+    libc.confstr(DARWIN_USER_TEMP_DIR, buffer, size)
+    return os.fsdecode(buffer.value) or None
+
+
+def _windows_user_temp() -> str | None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            for name in ("TEMP", "TMP"):
+                try:
+                    value, _ = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                if value:
+                    return winreg.ExpandEnvironmentStrings(value)
+    except OSError:
+        pass
+    local = os.environ.get("LOCALAPPDATA")
+    return os.path.join(local, "Temp") if local else None
+
+
+def host_temp_dir() -> str:
+    found = tempfile.gettempdir()
+    if not _in_owner_root(Path(os.path.realpath(found))):
+        return found
+    if sys.platform == "win32":
+        native = _windows_user_temp()
+    elif sys.platform == "darwin":
+        native = _darwin_user_temp()
+    else:
+        native = "/tmp"
+    return native or found
 
 
 def _read_bytes(path: Path) -> bytes | None:

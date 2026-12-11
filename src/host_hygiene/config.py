@@ -7,7 +7,6 @@ import os
 import posixpath
 import re
 import sys
-import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -16,6 +15,7 @@ from typing import Any
 
 import platformdirs
 
+from host_hygiene import owner
 from host_hygiene.policy import Band, band_from_pressure
 from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT, AllowEntry
 
@@ -661,7 +661,7 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
     if not isinstance(variables, dict) or not all(isinstance(v, str) for v in variables.values()):
         check.add("[vars] must map names to strings")
         variables = {}
-    values = {"tmp": tempfile.gettempdir(), "home": str(Path.home())}
+    values = {"tmp": owner.host_temp_dir(), "home": str(Path.home())}
     values.update({k: v for k, v in variables.items() if k not in ("tmp", "home", "state")})
     expand = _Expander(check, values)
     package = _package(check, document, overlay, expand)
