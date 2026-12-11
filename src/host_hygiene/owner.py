@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ from typing import Literal
 import psutil
 
 from host_hygiene import state
+from host_hygiene.proof import is_reparse, real_dir
 
 SCHEMA = 2
 OWNER_FILE = ".host-hygiene-owner.json"
@@ -24,6 +26,8 @@ PROC_ROOT = Path("/proc")
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 STARTTIME_FIELD = 19
 STATE_FIELD = 0
+RECORD_LIMIT = 4096
+UID_FIELD = "Uid:"
 
 
 class Liveness(Enum):
@@ -47,6 +51,7 @@ class OwnerRecord:
     producer: str
     sid: int | None = None
     broker_ref: dict | None = None
+    pid_ns: str | None = None
 
     def as_json(self) -> dict[str, object]:
         return asdict(self)
@@ -67,6 +72,34 @@ def boot_id() -> str | None:
     except OSError:
         return None
     return value or None
+
+
+def pid_namespace() -> str | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        value = os.readlink(PROC_ROOT / "self" / "ns" / "pid")
+    except OSError:
+        return None
+    return value or None
+
+
+def process_uid(pid: int) -> int | None:
+    if sys.platform.startswith("linux"):
+        try:
+            text = (PROC_ROOT / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            if line.startswith(UID_FIELD):
+                try:
+                    return int(line.split()[1])
+                except (IndexError, ValueError):
+                    return None
+    try:
+        return psutil.Process(pid).uids().real
+    except (psutil.Error, OSError, AttributeError):
+        return None
 
 
 def _linux_probe(pid: int) -> ProcessProbe | None:
@@ -122,25 +155,48 @@ def liveness(record: OwnerRecord) -> Liveness:
     current_boot = boot_id()
     if record.boot_id and current_boot and record.boot_id != current_boot:
         return Liveness.DEAD
+    if sys.platform.startswith("linux"):
+        current_ns = pid_namespace()
+        if current_ns is None or record.pid_ns != current_ns:
+            return Liveness.UNKNOWN
     found = probe(record.pid)
     if found.state is not Liveness.ALIVE:
         return found.state
     return Liveness.ALIVE if found.start_token == record.start_token else Liveness.DEAD
 
 
-def _write_atomic(path: Path, value: dict[str, object]) -> None:
+def _encode(record: OwnerRecord) -> bytes:
+    return json.dumps(record.as_json(), sort_keys=True).encode("utf-8") + b"\n"
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
     staging = path.with_name(f".{path.name}.{os.getpid()}.staging")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(staging, flags, 0o600)
     try:
-        os.write(descriptor, json.dumps(value, sort_keys=True).encode("utf-8") + b"\n")
+        os.write(descriptor, data)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
     state.replace_file(staging, path)
 
 
-def _record_for(pid: int, label: str, producer: str, broker_ref: dict | None = None) -> OwnerRecord:
+def _check_root(root: Path) -> None:
+    try:
+        info = os.lstat(root)
+    except OSError as error:
+        raise OwnerError(f"root {root} is unreadable: {error}") from error
+    if not real_dir(info):
+        raise OwnerError(f"root {root} is not a real directory")
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise OwnerError(f"root {root} is not owned by the current user")
+    if os.path.lexists(root / OWNER_FILE):
+        raise OwnerError(f"root {root} already holds an owner record")
+
+
+def _record_for(
+    pid: int, label: str, producer: str, broker_ref: dict | None = None
+) -> tuple[OwnerRecord, bytes]:
     if not isinstance(label, str) or LABEL_PATTERN.fullmatch(label) is None:
         raise OwnerError(f"label must match {LABEL_PATTERN.pattern}")
     if broker_ref is not None and not isinstance(broker_ref, dict):
@@ -148,7 +204,9 @@ def _record_for(pid: int, label: str, producer: str, broker_ref: dict | None = N
     found = probe(pid)
     if found.state is not Liveness.ALIVE or found.start_token is None:
         raise OwnerError(f"pid {pid} is not a live readable process ({found.reason})")
-    return OwnerRecord(
+    if hasattr(os, "getuid") and process_uid(pid) != os.getuid():
+        raise OwnerError(f"pid {pid} is not a process of the current user")
+    record = OwnerRecord(
         SCHEMA,
         pid,
         found.start_token,
@@ -158,7 +216,12 @@ def _record_for(pid: int, label: str, producer: str, broker_ref: dict | None = N
         producer,
         session_id(pid),
         broker_ref,
+        pid_namespace(),
     )
+    data = _encode(record)
+    if len(data) > RECORD_LIMIT:
+        raise OwnerError(f"owner record is {len(data)} bytes, over the {RECORD_LIMIT} byte limit")
+    return record, data
 
 
 def session_id(pid: int) -> int | None:
@@ -173,24 +236,69 @@ def session_id(pid: int) -> int | None:
 def write_record(
     root: Path, *, pid: int, label: str, producer: str, broker_ref: dict | None = None
 ) -> OwnerRecord:
-    record = _record_for(pid, label, producer, broker_ref)
-    _write_atomic(Path(root) / OWNER_FILE, record.as_json())
+    record, data = _record_for(pid, label, producer, broker_ref)
+    root = Path(root)
+    _check_root(root)
+    _write_atomic(root / OWNER_FILE, data)
     return record
 
 
 def create_root(
     base: Path, *, label: str, pid: int, producer: str, broker_ref: dict | None = None
 ) -> Path:
-    record = _record_for(pid, label, producer, broker_ref)
+    _, data = _record_for(pid, label, producer, broker_ref)
     root = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{label}-", dir=base))
-    _write_atomic(root / OWNER_FILE, record.as_json())
+    _check_root(root)
+    _write_atomic(root / OWNER_FILE, data)
     return root
 
 
-def read_record(root: Path) -> OwnerRecord | None:
+def _read_bytes(path: Path) -> bytes | None:
     try:
-        value = json.loads((Path(root) / OWNER_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        before = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(before.st_mode) or is_reparse(before):
+        return None
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info):
+            return None
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            return None
+        if info.st_size > RECORD_LIMIT:
+            return None
+        chunks = []
+        size = 0
+        while size <= RECORD_LIMIT:
+            chunk = os.read(descriptor, RECORD_LIMIT + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if size > RECORD_LIMIT:
+        return None
+    return b"".join(chunks)
+
+
+def read_record(root: Path) -> OwnerRecord | None:
+    data = _read_bytes(Path(root) / OWNER_FILE)
+    if data is None:
+        return None
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except ValueError:
         return None
     if not isinstance(value, dict) or value.get("schema") != SCHEMA:
         return None
@@ -205,6 +313,7 @@ def read_record(root: Path) -> OwnerRecord | None:
             producer=str(value.get("producer", "")),
             sid=value.get("sid"),
             broker_ref=value.get("broker_ref"),
+            pid_ns=value.get("pid_ns"),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -214,6 +323,8 @@ def read_record(root: Path) -> OwnerRecord | None:
     if record.boot_id is not None and not isinstance(record.boot_id, str):
         return None
     if record.broker_ref is not None and not isinstance(record.broker_ref, dict):
+        return None
+    if record.pid_ns is not None and not isinstance(record.pid_ns, str):
         return None
     if record.sid is not None and (isinstance(record.sid, bool) or not isinstance(record.sid, int)):
         return None
