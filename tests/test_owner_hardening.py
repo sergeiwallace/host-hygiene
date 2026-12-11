@@ -76,8 +76,9 @@ def _read_bounded(root: Path) -> tuple[bool, list]:
 
 def _age(*paths: Path) -> None:
     old = time.time() - OLD_SECONDS
+    own = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
     for path in paths:
-        os.utime(path, (old, old), follow_symlinks=False)
+        os.utime(path, (old, old), **own)
 
 
 @LINUX_ONLY
