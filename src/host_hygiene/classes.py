@@ -232,7 +232,7 @@ def _is_owner_root(entry: os.DirEntry[str]) -> bool:
         return (
             entry.is_dir(follow_symlinks=False)
             and real_dir(entry.stat(follow_symlinks=False))
-            and os.path.isfile(os.path.join(entry.path, owner.OWNER_FILE))
+            and os.path.lexists(os.path.join(entry.path, owner.OWNER_FILE))
         )
     except OSError:
         return False
