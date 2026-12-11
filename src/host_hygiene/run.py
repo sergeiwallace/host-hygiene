@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ PRE_RUN_TIMEOUT_SECONDS = 300.0
 PRESSURE_STATE_FILE = "pressure-state.json"
 HISTORY_WINDOW_SECONDS = 3600
 PURGE_KINDS = ("owner-root", "age-residue")
+NOTIFY_TIMEOUT_SECONDS = 120.0
 
 
 def history_root(config: Config) -> Path:
@@ -61,6 +63,7 @@ class PassResult:
     pressure: bool = False
     residency_unknown: dict[str, Any] | None = None
     event_deadline: bool = False
+    over_budget_notice: dict[str, Any] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -81,6 +84,7 @@ class PassResult:
             "pressure": self.pressure,
             "residency_unknown": self.residency_unknown,
             "event_deadline": self.event_deadline,
+            "over_budget_notice": self.over_budget_notice,
         }
 
 
@@ -214,6 +218,13 @@ def _path_class(
         else:
             report.record(Outcome(str(candidate.path), proof, "kept"))
             done.add(str(candidate.path))
+            if report.over_budget is not None and (proof.stage, proof.reason) == (
+                "owner",
+                "alive",
+            ):
+                found_over = engine.over_budget(candidate, ctx)
+                if found_over is not None:
+                    report.over_budget.append(found_over)
     vetoed = delete.veto(
         [str(c.path) for c in proved],
         ctx.config.package.delete_veto,
@@ -276,6 +287,8 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     if hasattr(engine, "execute"):
         return engine.execute(ctx), None
     report = ClassReport(name, klass.kind)
+    if isinstance(engine, OwnerRootClass):
+        report.over_budget = []
     resume = None
     try:
         if isinstance(engine, OwnerProcessClass):
@@ -396,6 +409,31 @@ def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: P
         result.outcome = "partial-deferred"
 
 
+def _notify_over_budget(config: Config, ctx: RunContext, result: PassResult) -> None:
+    """Send the pass's over-budget live roots to ``over_budget_notify`` as JSON on stdin.
+
+    A dry run sends nothing. A notifier that cannot start, times out or exits non-zero
+    makes the pass ``failing``, so ``status`` shows a notice that did not go out.
+    """
+    found = [row for report in result.classes for row in report.get("over_budget") or []]
+    argv = config.package.over_budget_notify
+    if not found or not argv or ctx.dry_run:
+        return
+    budget = process.bounded_timeout(NOTIFY_TIMEOUT_SECONDS, ctx.command_deadline())
+    if budget is None:
+        result.over_budget_notice = {"status": "deferred", "reason": "event-deadline"}
+        return
+    payload = {"pass": result.pass_name, "over_budget": found}
+    sent = process.run_command(argv, timeout=budget[0], stdin_text=json.dumps(payload))
+    if sent.returncode == 0:
+        result.over_budget_notice = {"status": "sent", "roots": len(found)}
+        return
+    reason = sent.reason or f"exit-{sent.returncode}"
+    result.over_budget_notice = {"status": "failing", "reason": reason}
+    result.outcome = "failing"
+    result.reason = result.reason or f"over-budget-notice:{reason}"
+
+
 def _any_deferred(result: PassResult) -> bool:
     return any(row.get("status") == "deferred" for row in result.classes)
 
@@ -448,6 +486,7 @@ def _locked_pass(
     )
     _classes(config, pass_name, ctx, result)
     _purge_quarantine(config, pass_name, ctx, result)
+    _notify_over_budget(config, ctx, result)
     result.event_deadline = event_bound and _any_deferred(result)
     if ctx.unreadable and _residency_unknown(result):
         result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())

@@ -20,7 +20,7 @@ import psutil
 
 from host_hygiene import measure, owner, process, proof, state
 from host_hygiene.config import ClassConfig, Config
-from host_hygiene.delete import QUARANTINE_DIR
+from host_hygiene.delete import QUARANTINE_DIR, allocated_bytes
 from host_hygiene.proof import (
     PROVED,
     Candidate,
@@ -45,6 +45,7 @@ OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 EVENT_DEADLINE = "event-deadline"
+LARGEST_LIMIT = 5
 
 
 @dataclass
@@ -182,6 +183,7 @@ class ClassReport:
     details: list[dict[str, Any]] = field(default_factory=list)
     plan: list[str] = field(default_factory=list)
     command: dict[str, Any] | None = None
+    over_budget: list[dict[str, Any]] | None = None
 
     def record(self, outcome: Outcome) -> None:
         if outcome.action == "planned":
@@ -212,6 +214,7 @@ class ClassReport:
             "plan": self.plan[:DETAIL_LIMIT],
             "details": self.details,
             "command": self.command,
+            **({} if self.over_budget is None else {"over_budget": self.over_budget}),
         }
 
 
@@ -346,10 +349,99 @@ def _residency_and_flock(
     return None
 
 
+@dataclass(frozen=True)
+class TreeSize:
+    bytes: int
+    children: dict[str, int]
+    partial: bool
+
+
+def _same_device(info: os.stat_result, top: os.stat_result) -> bool:
+    """Whether a directory entry is on *top*'s device. Windows ``DirEntry.stat`` leaves
+    ``st_dev`` 0, and a mounted volume there is a reparse point ``real_dir`` already skips."""
+    return sys.platform == "win32" or info.st_dev == top.st_dev
+
+
+def tree_size(path: Path, deadline: float) -> TreeSize:
+    """Allocated bytes under *path*, by top-level child, on its own device, until *deadline*."""
+    try:
+        top = os.lstat(path)
+    except OSError:
+        return TreeSize(0, {}, True)
+    total = allocated_bytes(top)
+    children: dict[str, int] = {}
+    stack: list[tuple[str, str | None]] = [(str(path), None)]
+    partial = False
+    while stack:
+        directory, child = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            partial = True
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                partial = True
+                continue
+            name = entry.name if child is None else child
+            size = allocated_bytes(info)
+            total += size
+            children[name] = children.get(name, 0) + size
+            if real_dir(info) and _same_device(info, top):
+                stack.append((entry.path, name))
+        if stack and time.monotonic() >= deadline:
+            partial = True
+            break
+    return TreeSize(total, children, partial)
+
+
 class OwnerRootClass:
     def __init__(self, klass: ClassConfig) -> None:
         self.klass = klass
         self.name = klass.name
+        self._scan_deadline: float | None = None
+
+    def over_budget(self, candidate: Candidate, ctx: RunContext) -> dict[str, Any] | None:
+        """The budget reading of a live top-level owner root over ``live_budget_bytes``.
+
+        Every root of one class shares one ``live_budget_scan_seconds`` walk bound per pass,
+        inside the pass deadline. A walk cut short reports only a reading already over.
+        """
+        budget = self.klass.live_budget_bytes
+        if budget is None or candidate.path.parent != candidate.root:
+            return None
+        record = owner.read_record(candidate.path)
+        if record is None:
+            return None
+        if self._scan_deadline is None:
+            self._scan_deadline = time.monotonic() + self.klass.live_budget_scan_seconds
+        deadline = self._scan_deadline
+        if ctx.deadline is not None:
+            deadline = min(deadline, ctx.deadline)
+        size = tree_size(candidate.path, deadline)
+        if size.bytes <= budget:
+            return None
+        largest = sorted(size.children.items(), key=lambda item: (-item[1], item[0]))
+        return {
+            "class": self.name,
+            "path": str(candidate.path),
+            "owner": {
+                "pid": record.pid,
+                "start_token": record.start_token,
+                "label": record.label,
+                "producer": record.producer,
+                "created_at": record.created_at,
+            },
+            "budget_bytes": budget,
+            "bytes": size.bytes,
+            "measured_partial": size.partial,
+            "largest": [
+                {"path": str(candidate.path / name), "bytes": used}
+                for name, used in largest[:LARGEST_LIMIT]
+            ],
+        }
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
         for root, entry in _owner_root_entries(self.klass, ctx.config):
