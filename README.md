@@ -319,6 +319,34 @@ or through `Start-Process` on Windows.
   `critical` by this pass's reading, or filling, still fires the pressure pass; a pass started
   by pressure skips it.
 
+## Owner records
+
+Changed in 0.1.5:
+
+- On Linux a record carries `pid_ns`, the writer's pid namespace as `/proc/self/ns/pid` reads
+  it (for example `pid:[4026531836]`). A producer inside another pid namespace, such as a
+  sandboxed shell, records a pid number that means a different process, or none, in the
+  namespace of the pass. Liveness still reads DEAD first when the record's `boot_id` differs
+  from the current one. After that, on Linux, it reads UNKNOWN when the current pid namespace
+  cannot be read, or when the record's `pid_ns` is missing or differs, so the root is kept as
+  `owner/unknown`. On macOS and Windows `pid_ns` is `null` and ignored.
+- A record written by 0.1.4 has no `pid_ns`. It is kept until the host reboots, and then reads
+  DEAD by its `boot_id`. A 0.1.4 record with a `null` `boot_id` has no boot rule to apply, so it
+  stays UNKNOWN and is kept even after a reboot.
+- A record file is read only when it is a regular file reached without a symlink, owned by the
+  effective user on POSIX, and no larger than 4096 bytes. It is opened with `O_NOFOLLOW` and
+  `O_NONBLOCK` where the OS has them, and the checks run on the open file, which must be the
+  file the path named. Any other record (a symlink, a FIFO, a directory, another user's file,
+  an oversized file, a failed read) reads as missing, and its root is kept as
+  `owner/missing-record`. A directory holding anything at the record's name is still an owner
+  root, so no `age-residue` class selects it.
+- `scratch-root`, the pytest plugin and the `create_root` and `write_record` functions refuse to
+  write a record for a pid of another user, or a record over 4096 bytes (a large `broker_ref`,
+  say), before they create anything. `write_record` also refuses a root that is a symlink, is
+  not a directory, is owned by another user on POSIX, or already holds a record. `create_root`
+  never checks the base it creates the root in, so a shared base such as a root-owned sticky
+  `/tmp`, or a symlinked `/tmp` on macOS, keeps working.
+
 ## Unreadable processes and the allow list
 
 Residency reads every same-user process's cwd and open files. A process that exits mid-read is
