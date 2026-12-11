@@ -635,7 +635,13 @@ class ToolCommandClass:
             report.status = "failing"
             report.reason = result.reason or f"exit-{result.returncode}"
             report.command["stderr"] = result.stderr_excerpt
+            if result.returncode is not None and _busy(self.klass, result.stderr):
+                report.status, report.reason = "skipped-busy", "busy"
         return report
+
+
+def _busy(klass: ClassConfig, stderr: str) -> bool:
+    return any(re.search(pattern, stderr) for pattern in klass.busy_output)
 
 
 def _cut(report: ClassReport) -> ClassReport:

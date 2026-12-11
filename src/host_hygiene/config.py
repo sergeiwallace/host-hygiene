@@ -83,7 +83,15 @@ CLASS_KEYS = {
         "min_age_seconds",
         "require",
     },
-    "tool-command": {"name", "kind", "apply", "run", "timeout_seconds", "volume"},
+    "tool-command": {
+        "name",
+        "kind",
+        "apply",
+        "run",
+        "timeout_seconds",
+        "volume",
+        "busy_output",
+    },
     "command": {"name", "kind", "apply", "run", "timeout_seconds"},
 }
 PROFILE_KEYS = {
@@ -161,6 +169,7 @@ class ClassConfig:
     run: tuple[str, ...] = ()
     timeout_seconds: float = 600.0
     volume: str | None = None
+    busy_output: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -608,10 +617,24 @@ def _class(
             elif volume is not None and volume not in volumes:
                 check.add(f"{where}: volume {volume!r} names no [[volume]]")
             values["volume"] = volume if isinstance(volume, str) else None
+            values["busy_output"] = _busy_output(check, raw.get("busy_output", []), where)
         values["timeout_seconds"] = _seconds(
             check, raw, "timeout_seconds", 600.0, where, zero=False
         )
     return ClassConfig(**values)
+
+
+def _busy_output(check: _Checker, value: object, where: str) -> tuple[str, ...]:
+    if not _strings(value):
+        check.add(f"{where}: busy_output must be a list of regular expressions")
+        return ()
+    for pattern in value:
+        try:
+            re.compile(pattern)
+        except re.error as error:
+            check.add(f"{where}: busy_output {pattern!r} is not a regular expression: {error}")
+            return ()
+    return tuple(value)
 
 
 def _pass(check: _Checker, raw: dict[str, Any], classes: list[str]) -> PassConfig | None:

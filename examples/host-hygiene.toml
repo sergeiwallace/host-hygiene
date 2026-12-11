@@ -92,6 +92,8 @@ name = "uv-cache"
 kind = "tool-command"
 run = ["uv", "cache", "prune"]
 timeout_seconds = 600
+# uv's report that another uv process held the cache lock past UV_LOCK_TIMEOUT.
+busy_output = ['Timeout \(\d+s\) when waiting for lock']
 
 [[pass]]
 name = "fast"

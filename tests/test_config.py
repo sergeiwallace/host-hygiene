@@ -131,6 +131,26 @@ REFUSALS = {
         """,
         "no volume key",
     ),
+    "busy_output that is not a list": (
+        """
+        [[class]]
+        name = "uv-cache"
+        kind = "tool-command"
+        run = ["uv", "cache", "prune"]
+        busy_output = "lock"
+        """,
+        "busy_output must be a list",
+    ),
+    "busy_output that is not a regular expression": (
+        """
+        [[class]]
+        name = "uv-cache"
+        kind = "tool-command"
+        run = ["uv", "cache", "prune"]
+        busy_output = ["Timeout ("]
+        """,
+        "is not a regular expression",
+    ),
     "overlay changing a proof rule": (
         """
         [[class]]
