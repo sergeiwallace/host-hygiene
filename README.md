@@ -99,6 +99,7 @@ manifest_limit = 50000      # descendants bound at proof time; over it the proof
 quarantine_grace_seconds = 86400  # quarantine leftovers older than this are purged
 residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
 over_budget_notify = []     # argv sent the pass's over-budget live roots as JSON on stdin
+unit_timeout_margin_seconds = 60  # a native unit stops a pass at time_budget_seconds + this
 
 [[volume]]                  # a filesystem to measure for pressure
 name = "tmp"
@@ -413,6 +414,15 @@ within the event budget on every backend; the next event runs whatever is overdu
 | Task Scheduler | Windows | one task per pass |
 | cron | Linux, macOS | one crontab line per pass |
 | hook | any | no OS unit; each `event` also runs every overdue pass |
+
+A systemd unit's `TimeoutStartSec` and a task's `ExecutionTimeLimit` are the pass's
+`time_budget_seconds` plus `[package] unit_timeout_margin_seconds` (default 60, a finite number
+>= 0; since 0.2.5). Earlier releases used `every_seconds`, so a pass with a budget close to or
+above its interval was killed while it still had budget left. The margin covers what a pass
+does after its deadline: the start of the interpreter before the deadline clock starts, the
+entry a walk is reading when the deadline passes, a move or removal already under way, and the
+history record. A timed dry run on a Linux host under heavy I/O ended 0.03 s past its 240 s
+budget. A launchd agent and a crontab line have no stop timeout.
 
 Each native unit schedules its first run relative to its own activation, never to boot
 (changed in 0.2.0): a systemd timer fires `OnActiveSec=2min` after the timer starts and then

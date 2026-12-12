@@ -56,7 +56,7 @@ class LinuxBackend(Backend):
             f"ExecStart={exec_start}\n"
             "Nice=10\n"
             "IOSchedulingClass=idle\n"
-            f"TimeoutStartSec={spec.every_seconds}s\n"
+            f"TimeoutStartSec={spec.stop_after_seconds}s\n"
         )
         timer = (
             "[Unit]\n"
