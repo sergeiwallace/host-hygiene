@@ -30,6 +30,8 @@ from host_hygiene.proof import (
     Unreadable,
     Visibility,
     flock_state,
+    listing,
+    past,
     real_dir,
     refused,
     tree_entries,
@@ -45,6 +47,7 @@ OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 EVENT_DEADLINE = "event-deadline"
+PASS_DEADLINE = "pass-deadline"
 LARGEST_LIMIT = 5
 
 
@@ -135,12 +138,19 @@ class RunContext:
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
     event_bound: bool = False
+    budget_deadline: float | None = None
 
     def expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
 
     def command_deadline(self) -> float | None:
-        return self.deadline if self.event_bound else None
+        """The cap on a subprocess: the event deadline for an event-bound pass, else the
+        pass's own time budget, so an overdue pass a hook runs may outlive the event."""
+        return self.deadline if self.event_bound else self.budget_deadline
+
+    @property
+    def cut_reason(self) -> str:
+        return EVENT_DEADLINE if self.event_bound else PASS_DEADLINE
 
     def command_timeout(self, configured: float) -> tuple[float, bool] | None:
         return process.bounded_timeout(configured, self.command_deadline())
@@ -259,11 +269,12 @@ def _root_paths(klass: ClassConfig, config: Config) -> list[Path]:
     return [config.roots[name].path for name in klass.roots if name in config.roots]
 
 
-def _entries(root: Path) -> list[os.DirEntry[str]]:
+def _entries(root: Path, deadline: float | None = None) -> list[os.DirEntry[str]]:
     try:
-        return [e for e in os.scandir(root) if not e.name.startswith(RESERVED_PREFIX)]
+        found = listing(root, deadline) or []
     except OSError:
         return []
+    return [e for e in found if not e.name.startswith(RESERVED_PREFIX)]
 
 
 def _is_owner_root(entry: os.DirEntry[str]) -> bool:
@@ -278,7 +289,7 @@ def _is_owner_root(entry: os.DirEntry[str]) -> bool:
 
 
 def _owner_root_entries(
-    klass: ClassConfig, config: Config
+    klass: ClassConfig, config: Config, deadline: float | None = None
 ) -> Iterable[tuple[Path, os.DirEntry[str]]]:
     for root in _root_paths(klass, config):
         for entry in _entries(root):
@@ -286,7 +297,7 @@ def _owner_root_entries(
                 continue
             yield root, entry
             if klass.nested_depth > 0:
-                for inner in _nested_owner_roots(Path(entry.path), klass):
+                for inner in _nested_owner_roots(Path(entry.path), klass, deadline):
                     yield root, inner
 
 
@@ -312,7 +323,9 @@ def _record_presence(directory: str) -> bool | None:
     return True
 
 
-def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[str]]:
+def _nested_owner_roots(
+    top: Path, klass: ClassConfig, deadline: float | None = None
+) -> Iterable[os.DirEntry[str]]:
     try:
         info = os.lstat(top)
     except OSError:
@@ -320,8 +333,12 @@ def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[s
     stack = [(top, 0)]
     seen = 0
     while stack:
+        if past(deadline):
+            return
         directory, level = stack.pop()
-        for entry in _entries(directory):
+        for entry in _entries(directory, deadline):
+            if past(deadline):
+                return
             seen += 1
             if seen > klass.nested_scan_max_entries:
                 return
@@ -352,9 +369,12 @@ def _nested_owner_proof(
             return _nested_refusal("nested-unscanned", str(where))
         directory, depth = stack.pop()
         try:
-            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+            found = listing(directory, ctx.deadline)
         except OSError:
             return _nested_refusal("nested-unscanned", directory)
+        if found is None:
+            return _nested_refusal("nested-unscanned", str(where))
+        entries = [e for e in found if e.name != owner.OWNER_FILE]
         for entry in entries:
             seen += 1
             if seen > klass.nested_scan_max_entries:
@@ -430,9 +450,12 @@ def _leftover_owner_proof(where: Path, bound: ClassConfig, ctx: RunContext) -> P
         if refusal is not None:
             return refusal
         try:
-            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+            found = listing(directory, ctx.deadline)
         except OSError:
             return _nested_refusal("nested-unscanned", directory)
+        if found is None:
+            return _nested_refusal("nested-unscanned", str(where))
+        entries = [e for e in found if e.name != owner.OWNER_FILE]
         for entry in entries:
             seen += 1
             if seen > bound.nested_scan_max_entries:
@@ -475,7 +498,7 @@ class QuarantinePurge:
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = _quarantined_at(where)
+            newest = _quarantined_at(where, ctx.deadline)
             if newest is None:
                 return refused("age", "unknown")
             if ctx.now - newest < ctx.config.package.quarantine_grace_seconds:
@@ -484,13 +507,17 @@ class QuarantinePurge:
         if refusal is not None:
             return refusal
         refusal = _residency_and_flock(
-            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+            where,
+            snapshot or ctx.fresh_snapshot(),
+            residency=True,
+            flock=True,
+            deadline=ctx.deadline,
         )
         return refusal or PROVED
 
 
-def _quarantined_at(path: Path) -> float | None:
-    newest = _newest_mtime(path)
+def _quarantined_at(path: Path, deadline: float | None = None) -> float | None:
+    newest = _newest_mtime(path, deadline)
     if newest is None or sys.platform == "win32":
         return newest
     try:
@@ -509,7 +536,12 @@ def _unreadable_detail(found) -> str:
 
 
 def _residency_and_flock(
-    path: Path, snapshot: ResidencySnapshot, *, residency: bool, flock: bool
+    path: Path,
+    snapshot: ResidencySnapshot,
+    *,
+    residency: bool,
+    flock: bool,
+    deadline: float | None = None,
 ) -> ProofResult | None:
     if residency:
         found = snapshot.residents(path)
@@ -519,7 +551,7 @@ def _residency_and_flock(
             reason = refused("residency", found.reason or "unknown")
             return dataclasses.replace(reason, detail=_unreadable_detail(found))
     if flock:
-        state = flock_state(path)
+        state = flock_state(path, deadline)
         if state == "held":
             return refused("flock", "held")
         if state == "unknown":
@@ -555,10 +587,13 @@ def tree_size(path: Path, deadline: float) -> TreeSize:
     while stack:
         directory, child = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            entries = listing(directory, deadline)
         except OSError:
             partial = True
             continue
+        if entries is None:
+            partial = True
+            break
         for entry in entries:
             try:
                 info = entry.stat(follow_symlinks=False)
@@ -625,7 +660,7 @@ class OwnerRootClass:
         }
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
-        for root, entry in _owner_root_entries(self.klass, ctx.config):
+        for root, entry in _owner_root_entries(self.klass, ctx.config, ctx.deadline):
             yield Candidate(Path(entry.path), root, self.name)
 
     def prove(
@@ -645,19 +680,23 @@ class OwnerRootClass:
             if refusal is not None:
                 return refusal
         refusal = _residency_and_flock(
-            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+            where,
+            snapshot or ctx.fresh_snapshot(),
+            residency=True,
+            flock=True,
+            deadline=ctx.deadline,
         )
         return refusal or PROVED
 
 
-def _newest_mtime(path: Path) -> float | None:
+def _newest_mtime(path: Path, deadline: float | None = None) -> float | None:
     try:
         info = os.lstat(path)
     except OSError:
         return None
     newest = info.st_mtime
     if real_dir(info):
-        entries = tree_entries(path, AGE_ENTRY_LIMIT)
+        entries = tree_entries(path, AGE_ENTRY_LIMIT, deadline)
         if entries is None:
             return None
         for entry in entries:
@@ -705,9 +744,9 @@ class AgeResidueClass:
         self._keep = compile_patterns(klass.exclude)
         self._newest: dict[Path, float | None] = {}
 
-    def newest(self, path: Path) -> float | None:
+    def newest(self, path: Path, deadline: float | None = None) -> float | None:
         if path not in self._newest:
-            self._newest[path] = _newest_mtime(path)
+            self._newest[path] = _newest_mtime(path, deadline)
         return self._newest[path]
 
     @property
@@ -799,7 +838,7 @@ class AgeResidueClass:
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = self.newest(where)
+            newest = self.newest(where, ctx.deadline)
             if newest is None:
                 return refused("age", "unknown")
             floor = self.klass.min_age_seconds if min_age is None else min_age
@@ -810,6 +849,7 @@ class AgeResidueClass:
             snapshot or ctx.fresh_snapshot(),
             residency="not-resident" in self.klass.require,
             flock="no-flock" in self.klass.require,
+            deadline=ctx.deadline,
         )
         if refusal is None and "not-tmpdir" in self.klass.require:
             markers = ctx.tmpdirs() if path is None else ctx.fresh_tmpdirs()
@@ -1157,11 +1197,11 @@ class ToolCommandClass:
             return report
         budget = ctx.command_timeout(self.klass.timeout_seconds)
         if budget is None:
-            return _cut(report)
+            return _cut(report, ctx)
         result = process.run_command(argv, timeout=budget[0])
         report.command.update({"exit": result.returncode, "reason": result.reason})
         if budget[1] and result.reason == "timeout":
-            return _cut(report)
+            return _cut(report, ctx)
         if result.returncode != 0:
             report.status = "failing"
             report.reason = result.reason or f"exit-{result.returncode}"
@@ -1175,9 +1215,9 @@ def _busy(klass: ClassConfig, stderr: str) -> bool:
     return any(re.search(pattern, stderr) for pattern in klass.busy_output)
 
 
-def _cut(report: ClassReport) -> ClassReport:
+def _cut(report: ClassReport, ctx: RunContext) -> ClassReport:
     report.status = "deferred"
-    report.reason = EVENT_DEADLINE
+    report.reason = ctx.cut_reason
     return report
 
 
@@ -1197,11 +1237,11 @@ class CommandClass:
         report.command = {"argv": argv}
         budget = ctx.command_timeout(self.klass.timeout_seconds)
         if budget is None:
-            return _cut(report)
+            return _cut(report, ctx)
         result = process.run_command(argv, timeout=budget[0])
         report.command.update({"exit": result.returncode, "reason": result.reason})
         if budget[1] and result.reason == "timeout":
-            return _cut(report)
+            return _cut(report, ctx)
         parsed: Any = None
         if result.returncode == 0:
             try:

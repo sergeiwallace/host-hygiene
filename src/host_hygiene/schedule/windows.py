@@ -97,7 +97,7 @@ class WindowsBackend(Backend):
             "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
             "    <StartWhenAvailable>true</StartWhenAvailable>\n"
             "    <Enabled>true</Enabled>\n"
-            f"    <ExecutionTimeLimit>{interval}</ExecutionTimeLimit>\n"
+            f"    <ExecutionTimeLimit>PT{spec.stop_after_seconds}S</ExecutionTimeLimit>\n"
             f"    <Priority>{BELOW_NORMAL_PRIORITY}</Priority>\n"
             "  </Settings>\n"
             '  <Actions Context="Author">\n'

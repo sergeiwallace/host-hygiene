@@ -22,6 +22,12 @@ class PassSpec:
     argv: tuple[str, ...]
     on_low_disk: bool = False
     on_logon: bool = False
+    timeout_seconds: int | None = None
+
+    @property
+    def stop_after_seconds(self) -> int:
+        """How long the OS scheduler lets one run take before it stops it."""
+        return self.every_seconds if self.timeout_seconds is None else self.timeout_seconds
 
 
 @dataclass(frozen=True)

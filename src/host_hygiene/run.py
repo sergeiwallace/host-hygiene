@@ -16,6 +16,8 @@ from host_hygiene import delete, history, measure, policy, process, state
 from host_hygiene import proof as _proof
 from host_hygiene.classes import (
     DEAD_SINCE_KEEP_SECONDS,
+    EVENT_DEADLINE,
+    PASS_DEADLINE,
     AgeResidueClass,
     ClassReport,
     DeadSince,
@@ -38,6 +40,7 @@ from host_hygiene.proof import (
 from host_hygiene.state import single_flight
 
 HELD_EXIT = 75
+LOCK_WAIT_SECONDS = 1.0
 PRE_RUN_TIMEOUT_SECONDS = 300.0
 PRESSURE_STATE_FILE = "pressure-state.json"
 HISTORY_WINDOW_SECONDS = 3600
@@ -226,6 +229,9 @@ def _path_class(
     engine: Any, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
 ) -> str | None:
     found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
+    if ctx.expired():
+        _deferred(ctx, report, len(found_all))
+        return after
     if after is not None:
         found_all = [c for c in found_all if str(c.path) > after]
     ordered = [str(c.path) for c in found_all]
@@ -236,6 +242,9 @@ def _path_class(
             _deferred(ctx, report, len(found_all) - position)
             return _done_prefix(ordered, done, after)
         candidate, proof = _bound_proof(engine, ctx, found)
+        if _cut_short(ctx, proof):
+            _deferred(ctx, report, len(found_all) - position)
+            return _done_prefix(ordered, done, after)
         if proof.proved:
             proved.append(candidate)
             continue
@@ -319,10 +328,16 @@ class _Judged:
             position = end
 
 
+def _cut_short(ctx: RunContext, proof: ProofResult) -> bool:
+    """Whether a refusal may come from a walk the pass deadline stopped, so the candidate is
+    deferred to the next pass rather than kept on a verdict nobody reached."""
+    return not proof.proved and ctx.expired()
+
+
 def _bound_proof(
     engine: Any, ctx: RunContext, found: Candidate, **floor: float | None
 ) -> tuple[Candidate | None, ProofResult]:
-    candidate = bind(found, limit=ctx.config.package.manifest_limit)
+    candidate = bind(found, limit=ctx.config.package.manifest_limit, deadline=ctx.deadline)
     if candidate is None:
         return None, refused("manifest", "unknown")
     proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot(), **floor)
@@ -396,6 +411,10 @@ def _age_class(
             return None
         floor = engine.trim_floor if found.root in active else None
         candidate, proof = _bound_proof(engine, ctx, found, min_age=floor)
+        if _cut_short(ctx, proof):
+            _flush(report, kept)
+            _deferred(ctx, report, len(found_all) - position)
+            return None
         if proof.proved:
             proved.append(candidate)
         else:
@@ -460,12 +479,14 @@ def _budget(
     total = walk.bytes
     chosen: list[tuple[Candidate, int]] = []
     for found, size in walk.counted:
-        if total <= klass.max_bytes:
+        if total <= klass.max_bytes or ctx.expired():
             break
         path = str(found.path)
         if path not in kept or (kept[path].stage, kept[path].reason) not in BUDGET_EVICTABLE:
             continue
         candidate, proof = _bound_proof(engine, ctx, found, min_age=klass.budget_min_age_seconds)
+        if _cut_short(ctx, proof):
+            break
         if not proof.proved:
             kept[path] = proof
             continue
@@ -562,7 +583,9 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     return report, resume
 
 
-def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str, str]:
+def _pre_run(
+    config: Config, trigger: str, deadline: float | None, event_bound: bool
+) -> tuple[str, str]:
     if not config.package.pre_run or trigger == "pressure":
         return "", ""
     budget = process.bounded_timeout(PRE_RUN_TIMEOUT_SECONDS, deadline)
@@ -570,7 +593,7 @@ def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str,
         return "deferred", "pre-run-not-started"
     result = process.run_command(config.package.pre_run, timeout=budget[0])
     if budget[1] and result.reason == "timeout":
-        return "deferred", "pre-run-event-deadline"
+        return "deferred", f"pre-run-{EVENT_DEADLINE if event_bound else PASS_DEADLINE}"
     if result.returncode == 0:
         return "", ""
     if result.returncode == HELD_EXIT:
@@ -711,7 +734,7 @@ def _notify_over_budget(config: Config, ctx: RunContext, result: PassResult) -> 
         return
     budget = process.bounded_timeout(NOTIFY_TIMEOUT_SECONDS, ctx.command_deadline())
     if budget is None:
-        result.over_budget_notice = {"status": "deferred", "reason": "event-deadline"}
+        result.over_budget_notice = {"status": "deferred", "reason": ctx.cut_reason}
         return
     payload = {"pass": result.pass_name, "over_budget": found}
     sent = process.run_command(argv, timeout=budget[0], stdin_text=json.dumps(payload))
@@ -743,15 +766,16 @@ def _locked_pass(
     visibility: Visibility | None,
     deadline: float,
     event_bound: bool,
+    budget: float,
 ) -> PassResult:
-    event_deadline = deadline if event_bound else None
-    outcome, reason = _pre_run(config, result.trigger, event_deadline)
+    commands = deadline if event_bound else budget
+    outcome, reason = _pre_run(config, result.trigger, commands, event_bound)
     if outcome == "failing":
         result.outcome, result.reason = outcome, reason
         return record(config, result)
     if outcome == "deferred":
         result.outcome, result.reason = "partial-deferred", reason
-        result.event_deadline = True
+        result.event_deadline = event_bound
         return record(config, result)
     now = time.time()
     measured = _measure(config, now)
@@ -774,6 +798,7 @@ def _locked_pass(
         measured.readings,
         deadline,
         event_bound=event_bound,
+        budget_deadline=budget,
     )
     _classes(config, pass_name, ctx, result)
     _purge_quarantine(config, pass_name, ctx, result)
@@ -782,6 +807,29 @@ def _locked_pass(
     if ctx.unreadable and _residency_unknown(result):
         result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
     dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
+    return record(config, result)
+
+
+def _lock(config: Config, pass_name: str) -> Path:
+    return config.package.state_dir / "locks" / f"{pass_name}.lock"
+
+
+def _running(config: Config, pass_name: str) -> str | None:
+    """The first pass in ``yield_to`` that holds its lock now. The probe takes and drops each
+    lock at once, and a pass waits LOCK_WAIT_SECONDS for its own lock, so a probe never
+    makes the pass it reads skip."""
+    for other in config.passes[pass_name].yield_to:
+        with single_flight(_lock(config, other)) as free:
+            if not free:
+                return other
+    return None
+
+
+def _yielded(config: Config, pass_name: str, result: PassResult, other: str) -> PassResult:
+    result.outcome, result.reason = "partial-deferred", f"yield-to-{other}"
+    result.classes = [
+        {"class": name, "status": "skipped-busy"} for name in config.passes[pass_name].classes
+    ]
     return record(config, result)
 
 
@@ -801,12 +849,14 @@ def run_pass(
     started = time.time()
     budget = time.monotonic() + config.passes[pass_name].time_budget_seconds
     deadline = budget if deadline is None else min(deadline, budget)
-    lock = config.package.state_dir / "locks" / f"{pass_name}.lock"
-    with single_flight(lock) as held:
+    with single_flight(_lock(config, pass_name), wait_seconds=LOCK_WAIT_SECONDS) as held:
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
-        _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
+        other = _running(config, pass_name)
+        if other is not None:
+            return _yielded(config, pass_name, result, other)
+        _locked_pass(config, pass_name, result, visibility, deadline, event_bound, budget)
     if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 

@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.4"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.5"
 ```
 
 ## Releasing
@@ -99,6 +99,7 @@ manifest_limit = 50000      # descendants bound at proof time; over it the proof
 quarantine_grace_seconds = 86400  # quarantine leftovers older than this are purged
 residency_unreadable_allow = []  # declared trusts for unreadable processes, see below
 over_budget_notify = []     # argv sent the pass's over-budget live roots as JSON on stdin
+unit_timeout_margin_seconds = 60  # a native unit stops a pass at time_budget_seconds + this
 
 [[volume]]                  # a filesystem to measure for pressure
 name = "tmp"
@@ -137,6 +138,7 @@ classes = ["session-scratch"]
 every_seconds = 300
 on = ["session-end", "pressure"]
 time_budget_seconds = 300   # when it runs out the rest is deferred and resumed next run
+yield_to = []               # skip this pass while any of these passes runs
 
 [profile.example-host]      # an overlay selected with --profile
 platform = "linux"          # linux | macos | windows
@@ -185,8 +187,9 @@ Class kinds:
   record that cannot be read as `owner/nested-unproven`, and a walk that reads more than
   `nested_scan_max_entries` entries, meets an unreadable directory or finds a directory below
   the depth limit as `owner/nested-unscanned`; each names the path. Since 0.2.4 the
-  nested-owner proof fails closed on an unreadable owner record and stops at the pass
-  deadline, both as `owner/nested-unscanned` (#26). The proof runs again on
+  nested-owner proof fails closed on an unreadable owner record as `owner/nested-unscanned`
+  (#26); since 0.2.5 a nested walk the pass deadline stops leaves the root deferred, see The
+  pass deadline. The proof runs again on
   the quarantined tree before removal. With no `delete_veto` a dead chain goes in one pass.
   When a `delete_veto` command keeps a root while it sees deeper owner records, a dead chain
   clears one level per pass, deepest first, so a chain d levels deep is gone within d + 1
@@ -351,6 +354,32 @@ fires it.
 
 A pass started by pressure skips `pre_run`, so it is never held.
 
+### The pass deadline
+
+Every pass has a deadline, `time_budget_seconds` after it starts (or the event deadline below,
+when that is earlier). Since 0.2.5 each walk a path class runs stops when the deadline passes:
+the candidate scan (the nested owner-root scan included), the manifest bound at proof time,
+the newest-mtime walk of an age proof, the flock walk, the nested-owner walk and the
+quarantine purge walk. Each walk checks the deadline before every entry, and reads a large
+directory listing in pieces so one listing cannot hold it past the deadline. A candidate whose
+proof is refused once the deadline has passed is deferred, not kept: it is not counted under
+`refused`, the class is `deferred`, and the next pass proves it again. A re-proof inside a
+delete that the deadline stops reads `flock/unknown`, so the candidate is moved back and kept.
+Before 0.2.5 a walk ran to
+its entry bound however long that took; on a Linux host under heavy I/O one nested owner-root
+scan took 106 s and one manifest walk 239 s, and the pass overran its 240 s budget by 108 s.
+
+### Passes that yield
+
+`yield_to` (new in 0.2.5) lists other passes of the same config. A pass that starts while one
+of them holds its lock runs no class: its record is `partial-deferred` with reason
+`yield-to-<pass>`, and every class in it reads `skipped-busy`, as a tool-command class whose
+tool is busy does. Its cursor is unchanged and its next scheduled run tries again. The check
+only takes and drops the other pass's lock, and every pass waits up to a second for its own
+lock, so the check never makes the other pass skip. A fast pass that yields to a daily pass
+over the same roots no longer walks them while the daily pass does, which matters on a host
+whose disk is already the bottleneck. `config check` refuses a name that is not a pass of the config, or the pass itself.
+
 ### Event deadlines
 
 A pass that an event drain runs because its `on` lists the event, or that `run_deferred`
@@ -358,8 +387,8 @@ resumes, has one deadline: the earlier of the drain's remaining `event_budget_se
 pass's own `time_budget_seconds`. The subprocesses such a pass starts are capped: a `command`
 or `tool-command` class, `pre_run`, `delete_veto` and `signal_broker` each get the smaller of
 their own timeout and the time left before that deadline, and are not started when no time is
-left. Path-class work (proofs, moves and removals) is not capped: a path class checks the
-deadline between candidates and stops there. The grace wait for an exiting owner is not capped
+left. Path-class walks stop at that deadline as on every pass, see The pass deadline; a move
+or removal already started runs to completion. The grace wait for an exiting owner is not capped
 either; it is added to the budget.
 
 Whenever that deadline, and not a command's own timeout, stops or prevents work, the pass
@@ -380,9 +409,16 @@ path. A `delete_veto` call that is not started or does not answer keeps its whol
 `pre_run` that fails for any other reason fails the pass before any class runs.
 
 A scheduled `run --pass`, and a pass the hook backend runs because it is overdue (`hook-due`),
-give each command its own configured timeout. `event install` runs only the passes whose `on`
-lists `install`, never a `hook-due` pass or a deferred one, so the installer's call stays
-within the event budget on every backend; the next event runs whatever is overdue.
+give each command the smaller of its own configured timeout and the time left in the pass's
+own `time_budget_seconds` (since 0.2.5; before, a command there ran to its own timeout, so a
+pass could end a whole command timeout past its budget). A command, `pre_run`, `delete_veto`,
+`signal_broker` or `over_budget_notify` call that budget cuts short is handled as an event cut
+above, with reason `pass-deadline` (`pre-run-pass-deadline` for `pre_run`) and
+`event_deadline: false`, so `status` counts the record as it counts any other deferred pass.
+A `hook-due` pass keeps the event deadline for its path-class work. `event install` runs only
+the passes whose `on` lists `install`, never a `hook-due` pass or a deferred one, so the
+installer's call stays within the event budget on every backend; the next event runs whatever
+is overdue.
 
 ## Schedulers
 
@@ -393,6 +429,15 @@ within the event budget on every backend; the next event runs whatever is overdu
 | Task Scheduler | Windows | one task per pass |
 | cron | Linux, macOS | one crontab line per pass |
 | hook | any | no OS unit; each `event` also runs every overdue pass |
+
+A systemd unit's `TimeoutStartSec` and a task's `ExecutionTimeLimit` are the pass's
+`time_budget_seconds` plus `[package] unit_timeout_margin_seconds` (default 60, a finite number
+>= 0; since 0.2.5). Earlier releases used `every_seconds`, so a pass with a budget close to or
+above its interval was killed while it still had budget left. The margin covers what a pass
+does after its deadline: the start of the interpreter before the deadline clock starts, the
+entry a walk is reading when the deadline passes, a move or removal already under way, and the
+history record. Two timed dry runs on a Linux host under heavy I/O ended 0.03 s and 2.3 s past
+a 240 s budget, and the slower one's process ran 256.6 s from start to exit. A launchd agent and a crontab line have no stop timeout.
 
 Each native unit schedules its first run relative to its own activation, never to boot
 (changed in 0.2.0): a systemd timer fires `OnActiveSec=2min` after the timer starts and then
@@ -435,10 +480,10 @@ whose roots include that root, or 60 seconds when none does, and the walk reads 
 largest `nested_scan_max_entries` of those classes, or 200000. A record that is alive, unknown
 or dead within its grace keeps the leftover as `owner/nested-owner`. A record that cannot be
 read keeps it as `owner/nested-unproven`. A walk that reaches its entry bound, meets a
-directory it cannot list or a record whose presence it cannot read, or runs into the pass
-deadline keeps it as `owner/nested-unscanned`. Each pass report counts these under the
-`quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
---json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
+directory it cannot list or a record whose presence it cannot read keeps it as
+`owner/nested-unscanned`; one the pass deadline stops leaves it deferred (since 0.2.5). Each
+pass report counts these under the `quarantine-purge` class's `refused` and names the
+directory in the entry's `detail`; `status --json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
 as before, and one whose owner is proved dead clears on the first pass after its grace, once
 the other proofs hold (on Windows, see the `MAX_PATH` limit under Platform notes).
 

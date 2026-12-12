@@ -48,6 +48,7 @@ DEFAULT_MIN_AGE_SECONDS = 21600
 DEFAULT_BUDGET_SCAN_SECONDS = 30.0
 DEFAULT_VETO_BATCH = 200
 DEFAULT_VETO_TIMEOUT_SECONDS = 60.0
+DEFAULT_UNIT_TIMEOUT_MARGIN_SECONDS = 60.0
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -81,6 +82,7 @@ PACKAGE_KEYS = {
     "quarantine_grace_seconds",
     "residency_unreadable_allow",
     "over_budget_notify",
+    "unit_timeout_margin_seconds",
 }
 VOLUME_KEYS = {"name", "path"}
 ROOT_KEYS = {"name", "path"}
@@ -92,7 +94,7 @@ PRESSURE_KEYS = {
     "exit_margin_pct",
     "time_to_full_minutes",
 }
-PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds"}
+PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds", "yield_to"}
 CLASS_KEYS = {
     "owner-root": {
         "name",
@@ -173,6 +175,7 @@ class PackageConfig:
     over_budget_notify: tuple[str, ...] = ()
     veto_batch: int = DEFAULT_VETO_BATCH
     veto_timeout_seconds: float = DEFAULT_VETO_TIMEOUT_SECONDS
+    unit_timeout_margin_seconds: float = DEFAULT_UNIT_TIMEOUT_MARGIN_SECONDS
 
 
 @dataclass(frozen=True)
@@ -246,6 +249,7 @@ class PassConfig:
     every_seconds: float
     on: tuple[str, ...]
     time_budget_seconds: float = 300.0
+    yield_to: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -284,6 +288,7 @@ class Config:
             "event_budget_seconds": self.package.event_budget_seconds,
             "veto_batch": self.package.veto_batch,
             "veto_timeout_seconds": self.package.veto_timeout_seconds,
+            "unit_timeout_margin_seconds": self.package.unit_timeout_margin_seconds,
             "roots": {name: str(item.path) for name, item in self.roots.items()},
             "volumes": {item.name: str(item.path) for item in self.volumes},
             "pressure": dataclasses.asdict(self.pressure),
@@ -297,6 +302,7 @@ class Config:
                     "classes": list(item.classes),
                     "every_seconds": item.every_seconds,
                     "on": list(item.on),
+                    "yield_to": list(item.yield_to),
                 }
                 for name, item in self.passes.items()
             },
@@ -556,6 +562,10 @@ def _package(
     if not _number(veto_timeout) or not 0 < veto_timeout < math.inf:
         check.add("[package] veto_timeout_seconds must be a finite number > 0")
         veto_timeout = DEFAULT_VETO_TIMEOUT_SECONDS
+    margin = table.get("unit_timeout_margin_seconds", DEFAULT_UNIT_TIMEOUT_MARGIN_SECONDS)
+    if not _number(margin) or not 0 <= margin < math.inf:
+        check.add("[package] unit_timeout_margin_seconds must be a finite number >= 0")
+        margin = DEFAULT_UNIT_TIMEOUT_MARGIN_SECONDS
     for key in (
         "delete_veto",
         "pre_run",
@@ -597,6 +607,7 @@ def _package(
         quarantine_grace_seconds=float(grace),
         veto_batch=veto_batch,
         veto_timeout_seconds=float(veto_timeout),
+        unit_timeout_margin_seconds=float(margin),
         residency_unreadable_allow=_allow_entries(
             table.get("residency_unreadable_allow", []),
             check,
@@ -851,7 +862,11 @@ def _pass(check: _Checker, raw: dict[str, Any], classes: list[str]) -> PassConfi
         check.add(f"{where}: on must list event kind names")
         events = []
     budget = _seconds(check, raw, "time_budget_seconds", 300.0, where, zero=False)
-    return PassConfig(name, tuple(expanded), every, tuple(events), budget)
+    yields = raw.get("yield_to", [])
+    if not _strings(yields):
+        check.add(f"{where}: yield_to must list pass names")
+        yields = []
+    return PassConfig(name, tuple(expanded), every, tuple(events), budget, tuple(yields))
 
 
 def parse(document: dict[str, Any], *, source: Path | None, profile: str | None) -> Config:
@@ -903,6 +918,10 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         if item.name in passes:
             check.add(f"[[pass]]: duplicate name {item.name!r}")
         passes[item.name] = item
+    for item in passes.values():
+        for other in item.yield_to:
+            if other == item.name or other not in passes:
+                check.add(f"[[pass]] {item.name!r}: yield_to names unknown pass {other!r}")
     evented = {name for item in passes.values() if item.on for name in item.classes}
     terms = [
         classes[name].term_seconds

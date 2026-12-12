@@ -14,6 +14,8 @@ delete_veto = []
 # non-zero keeps its batch as veto/unjudged.
 veto_batch = 200
 veto_timeout_seconds = 60
+# A native unit stops a pass this long after its time_budget_seconds runs out.
+unit_timeout_margin_seconds = 60
 scheduler = "native"
 pre_run = []
 # A process whose open files and cwd cannot be read keeps every root, because it might hold a
@@ -153,6 +155,8 @@ on = [
   "pressure",
   "memory-pressure",
 ]
+# Skip a run that starts while the daily pass, which walks the same roots, is running.
+yield_to = ["daily"]
 
 [[pass]]
 name = "cache-trim"
