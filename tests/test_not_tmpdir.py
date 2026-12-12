@@ -149,3 +149,22 @@ def test_given_a_zombie_same_user_process_when_run_then_it_does_not_make_tmpdir_
 
     assert code == 0
     assert not entry.exists(), outcomes(value)
+
+
+@pytest.mark.parametrize("name", ["TMPDIR", "TEMP", "TMP"])
+def test_given_the_pass_own_temp_dir_is_a_candidate_when_dry_run_then_kept_in_use(
+    setup, capsys, monkeypatch, name
+):
+    entry = old_entry(setup, "job-own")
+    for other in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, str(entry / "sub"))
+    write(setup)
+
+    code, value = cli_json(
+        capsys, "run", "--pass", "fast", "--dry-run", "--config", str(setup.file)
+    )
+
+    assert code == 0
+    assert entry.exists()
+    assert outcomes(value)["job-own"] == ("kept", "tmpdir/in-use")

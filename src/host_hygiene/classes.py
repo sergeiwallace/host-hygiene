@@ -802,8 +802,8 @@ def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
 
 @dataclass(frozen=True)
 class TmpdirSnapshot:
-    """Every same-user process's TMPDIR, TEMP and TMP, and the pids whose environment could
-    not be read. A process the residency allow list trusts is skipped for both."""
+    """Every same-user process's TMPDIR, TEMP and TMP, this one's included, and the pids whose
+    environment could not be read. A process the residency allow list trusts is skipped for both."""
 
     markers: tuple[str, ...]
     unreadable: tuple[int, ...]
@@ -812,7 +812,7 @@ class TmpdirSnapshot:
     def take(cls, allow: tuple[proof.AllowEntry, ...] = ()) -> TmpdirSnapshot:
         own = os.getpid()
         table = {proc.pid: proc for proc in proof.PROCESS_SOURCE()}
-        markers: list[str] = []
+        markers = [_normal(os.environ[name]) for name in TMPDIR_NAMES if os.environ.get(name)]
         unreadable: list[int] = []
         for proc in table.values():
             same = None if proc.pid == own else _same_user(proc)
