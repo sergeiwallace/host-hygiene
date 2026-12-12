@@ -61,6 +61,7 @@ def test_given_native_scheduler_when_installed_then_units_cover_every_pass(
         "run",
         "--pass",
         "fast",
+        "--scheduled",
         "--config",
         os.path.abspath(setup.file),
     )
