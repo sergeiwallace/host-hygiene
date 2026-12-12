@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.11"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.12"
 ```
 
 ## Releasing
@@ -116,7 +116,8 @@ name = "session-scratch"
 kind = "owner-root"         # owner-root | owner-process | age-residue | tool-command | command
 roots = ["tmp"]
 grace_seconds = 60
-nested = false              # owner-root only: also take owner roots one level inside each one
+nested_depth = 0            # owner-root only: also take owner roots up to this many levels down
+nested_scan_max_entries = 200000  # owner-root only: entries one nested walk may read
 live_budget_bytes = 2147483648  # owner-root only, optional: report a live root above this size
 live_budget_scan_seconds = 20   # owner-root only: walk time for all of the class's live roots
 
@@ -151,13 +152,25 @@ Class kinds:
   recorded `deferred`, for the next event or fast pass. A process that dies with no event (a
   crash, a kill) is reaped by a later fast pass once `grace_seconds` have passed since the pass
   that first read it DEAD. `config check` refuses an `event_budget_seconds` below the largest
-  `term_seconds` of the evented `owner-process` classes plus 30 seconds. With `nested = true`
-  (new in 0.1.6) the class also takes the owner roots directly inside each top-level owner root,
-  for example a tool's scratch root made inside a session's root, and an exit event matches
-  them the same way. Each nested root needs the same owner, grace, residency, flock and
-  visibility proofs. The containing root is a candidate of its own and is kept while its owner
-  lives, so a dead nested root is removed from inside a live one. Without the key only
-  top-level entries are candidates.
+  `term_seconds` of the evented `owner-process` classes plus 30 seconds. With `nested_depth`
+  above 0 (new in 0.1.12; it replaces 0.1.6's `nested = true`, which `config check` now
+  refuses, and `nested_depth = 1` takes the same candidates) the class also takes every owner root up to that many
+  directory levels below each top-level owner root, whatever lies between, for example a
+  tool's scratch root made inside a session's root, and an exit event matches them the same
+  way. The walk follows no link, stays on the root's device and skips reparse points. Each
+  nested root needs the same owner, grace, residency, flock and visibility proofs. The
+  containing root is a candidate of its own and is kept while its owner lives, so a dead
+  nested root is removed from inside a live one. A dead root also needs the nested-owner
+  proof: every owner record beneath it, down to the same depth below its top-level root, must
+  read dead past `grace_seconds`. A record that does not is kept as `owner/nested-owner`, a
+  record that cannot be read as `owner/nested-unproven`, and a walk that reads more than
+  `nested_scan_max_entries` entries, meets an unreadable directory or finds a directory below
+  the depth limit as `owner/nested-unscanned`; each names the path. The proof runs again on
+  the quarantined tree before removal. With no `delete_veto` a dead chain goes in one pass.
+  When a `delete_veto` command keeps a root while it sees deeper owner records, a dead chain
+  clears one level per pass, deepest first, so a chain d levels deep is gone within d + 1
+  passes once its grace has run. With `nested_depth = 0`, the default, only top-level entries
+  are candidates and no nested proof runs.
   With `live_budget_bytes` (new in 0.1.10) the class also measures each top-level root whose
   owner is alive and reports the ones above the budget in the class's `over_budget` list:
   the path, the owner record (pid, start token, label, producer), the bytes measured, the

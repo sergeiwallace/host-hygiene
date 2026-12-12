@@ -248,10 +248,83 @@ def _owner_root_entries(
             if not _is_owner_root(entry):
                 continue
             yield root, entry
-            if klass.nested:
-                for inner in _entries(Path(entry.path)):
-                    if _is_owner_root(inner):
-                        yield root, inner
+            if klass.nested_depth > 0:
+                for inner in _nested_owner_roots(Path(entry.path), klass):
+                    yield root, inner
+
+
+def _descends(entry: os.DirEntry[str], top: os.stat_result) -> bool | None:
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return real_dir(info) and _same_device(info, top)
+
+
+def _holds_record(directory: str) -> bool:
+    return os.path.lexists(os.path.join(directory, owner.OWNER_FILE))
+
+
+def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[str]]:
+    try:
+        info = os.lstat(top)
+    except OSError:
+        return
+    stack = [(top, 0)]
+    seen = 0
+    while stack:
+        directory, level = stack.pop()
+        for entry in _entries(directory):
+            seen += 1
+            if seen > klass.nested_scan_max_entries:
+                return
+            if not _descends(entry, info):
+                continue
+            if _holds_record(entry.path):
+                yield entry
+            if level + 1 < klass.nested_depth:
+                stack.append((Path(entry.path), level + 1))
+
+
+def _nested_refusal(reason: str, path: str) -> ProofResult:
+    return dataclasses.replace(refused("owner", reason), detail=path)
+
+
+def _nested_owner_proof(
+    where: Path, candidate: Candidate, klass: ClassConfig, ctx: RunContext
+) -> ProofResult | None:
+    try:
+        level = len(candidate.path.relative_to(candidate.root).parts) - 1
+        top = os.lstat(where)
+    except (ValueError, OSError):
+        return _nested_refusal("nested-unscanned", str(where))
+    stack = [(str(where), level)]
+    seen = 0
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+        except OSError:
+            return _nested_refusal("nested-unscanned", directory)
+        for entry in entries:
+            seen += 1
+            if seen > klass.nested_scan_max_entries:
+                return _nested_refusal("nested-unscanned", str(where))
+            descends = _descends(entry, top)
+            if descends is None:
+                return _nested_refusal("nested-unscanned", entry.path)
+            if not descends:
+                continue
+            if depth + 1 > klass.nested_depth:
+                return _nested_refusal("nested-unscanned", entry.path)
+            if _holds_record(entry.path):
+                record, refusal = _owner_dead_past_grace(Path(entry.path), klass, ctx)
+                if record is None:
+                    return _nested_refusal("nested-unproven", entry.path)
+                if refusal is not None:
+                    return _nested_refusal("nested-owner", entry.path)
+            stack.append((entry.path, depth + 1))
+    return None
 
 
 def _owner_dead_past_grace(
@@ -459,6 +532,10 @@ class OwnerRootClass:
         _, refusal = _owner_dead_past_grace(where, self.klass, ctx)
         if refusal is not None:
             return refusal
+        if self.klass.nested_depth > 0:
+            refusal = _nested_owner_proof(where, candidate, self.klass, ctx)
+            if refusal is not None:
+                return refusal
         refusal = _residency_and_flock(
             where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
         )

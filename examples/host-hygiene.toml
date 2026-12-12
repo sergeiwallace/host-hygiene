@@ -65,6 +65,11 @@ name = "session-scratch"
 kind = "owner-root"
 roots = ["tmp"]
 grace_seconds = 60
+# Owner roots up to this many directory levels below each top-level root are
+# candidates too. A dead root is kept while any owner record that deep beneath it
+# is not dead, or while its walk is cut short by the entry bound.
+nested_depth = 64
+nested_scan_max_entries = 200000
 # A live root over this many bytes is reported as over_budget and sent to
 # [package] over_budget_notify; it is never removed for it.
 live_budget_bytes = 2147483648
