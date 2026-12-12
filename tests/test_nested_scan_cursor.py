@@ -79,8 +79,8 @@ def _pass(capsys, setup, *extra: str) -> tuple[dict, float]:
 
 def _by_class(value: dict) -> dict[str, dict]:
     """The pass's class reports by name. A pass that resumes at a later class after the last
-    pass ran out of time reports only the classes it ran, so a loop over passes skips a pass
-    that did not run the class it reads."""
+    pass ran out of time reports only the classes it ran, and a class the pass stopped before
+    its nested walk began reports no nested_scan, so a loop over passes skips such a pass."""
     return {item["class"]: item for item in value["classes"]}
 
 
@@ -88,7 +88,11 @@ def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_late
     setup, children, capsys, slow_reads
 ):
     """Each pass that stops short moves the cursor forward, so the walk ends and the later
-    class runs. The pass count is bounded by the tree, not by how fast the runner reads."""
+    class runs. The pass count is bounded by the tree, not by how fast the runner reads.
+
+    A scan that completes starts again from the top on the next pass, so the forward check
+    restarts with it. A pass that ran out before the nested walk began, or that resumed at the
+    later class, reports no scan and is skipped."""
     budget = 1.0 * TIME_SCALE
     width = 60
     _write(setup, budget=budget, depth=4)
@@ -103,10 +107,15 @@ def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_late
         statuses.append(reports["later"]["status"])
         if statuses[-1] == "completed":
             break
-        following = reports["scratch"]["nested_scan"]["next"] if "scratch" in reports else None
-        if following is not None:
-            assert not reached or following["at"] > reached[-1], (reached, following)
-            reached.append(following["at"])
+        scan = reports.get("scratch", {}).get("nested_scan")
+        if scan is None:
+            continue
+        if scan["status"] == "complete":
+            reached = []
+            continue
+        following = scan["next"]
+        assert not reached or following["at"] > reached[-1], (reached, following)
+        reached.append(following["at"])
 
     assert statuses[-1] == "completed", statuses
 
@@ -148,7 +157,7 @@ def test_given_dead_nested_roots_past_one_share_when_passes_repeat_then_every_on
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
         report = _by_class(value).get("scratch")
-        if report is not None:
+        if report is not None and "nested_scan" in report:
             scans.append(report["nested_scan"]["status"])
         if not any(path.exists() for path in dead):
             break
@@ -179,7 +188,7 @@ def test_given_a_dry_run_cut_by_the_share_when_the_next_runs_then_it_resumes_whe
         if report is None:
             continue
         planned.extend(report["plan"])
-        if report["nested_scan"]["status"] == "complete":
+        if report.get("nested_scan", {}).get("status") == "complete":
             break
 
     assert sorted(set(planned)) == sorted(str(path) for path in dead)
@@ -238,7 +247,7 @@ def test_given_a_share_shorter_than_one_directory_read_when_passes_repeat_then_e
         if report is None:
             continue
         planned.extend(report["plan"])
-        if report["nested_scan"]["status"] == "complete":
+        if report.get("nested_scan", {}).get("status") == "complete":
             break
 
     assert sorted(set(planned)) == sorted(str(path) for path in dead)
