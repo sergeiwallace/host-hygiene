@@ -19,6 +19,7 @@ from host_hygiene.proof import (
     Candidate,
     Outcome,
     SharingViolation,
+    Unbound,
     bind,
     path_identity,
     refused,
@@ -248,12 +249,12 @@ def test_given_the_isolation_dir_swapped_after_its_contents_are_freed_then_the_b
     assert not victim.exists()
 
 
-def test_given_a_tree_over_the_manifest_bound_when_bound_then_the_proof_is_unknown(tmp_path):
+def test_given_a_tree_over_the_manifest_bound_when_bound_then_it_is_unbound_over_limit(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
     victim = _tree(root)
 
-    assert bind(Candidate(victim, root, "test"), limit=2) is None
+    assert bind(Candidate(victim, root, "test"), limit=2) == Unbound("over-limit")
 
 
 def _quarantine_of(root: Path) -> Path:

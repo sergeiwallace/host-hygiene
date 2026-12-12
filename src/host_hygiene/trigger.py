@@ -25,6 +25,8 @@ _SLUG = re.compile(r"[^a-z0-9-]+")
 
 INSTALL = "install"
 HOOK_DUE = "hook-due"
+DEFERRED = "deferred"
+FRESH_HELD = (INSTALL, DEFERRED)
 
 EXIT_OK = 0
 EXIT_NOT_QUEUED = 1
@@ -205,7 +207,7 @@ def _move(source: Path, target: Path) -> bool:
 def _due(config: Config, kinds: set[str], ran: set[str], now: float) -> list[tuple[str, str]]:
     install = INSTALL in kinds
     deferred = [] if install else read_deferred(config)
-    due = [(name, "deferred") for name in deferred if name in config.passes]
+    due = [(name, DEFERRED) for name in deferred if name in config.passes]
     hook = state.backend(config) == "hook" and not install
     for item in config.passes.values():
         if item.name in ran or any(name == item.name for name, _ in due):
@@ -244,6 +246,15 @@ def _ran(config: Config, name: str) -> None:
         state.write_json(deferred_path(config), [n for n in pending if n != name])
 
 
+def _fresh(config: Config, name: str, kind: str) -> bool:
+    """Whether an install event or a deferred rerun leaves *name* alone because the pass sets
+    start_when_fresh = false and its last success is within its every_seconds."""
+    item = config.passes[name]
+    if kind not in FRESH_HELD or item.start_when_fresh is not False:
+        return False
+    return not health.overdue(config, item, time.time())
+
+
 def _run_due(
     config: Config, due: list[tuple[str, str]], ran: set[str], deadline: float, results: list
 ) -> None:
@@ -251,6 +262,10 @@ def _run_due(
         if name in ran:
             continue
         ran.add(name)
+        if _fresh(config, name, kind):
+            _ran(config, name)
+            results.append({"pass": name, "outcome": "skipped-fresh", "trigger": kind})
+            continue
         if time.monotonic() >= deadline:
             _defer(config, name, kind)
             results.append({"pass": name, "outcome": "deferred", "trigger": kind})
@@ -313,7 +328,7 @@ def run_deferred(config: Config, *, skip: str | None = None) -> list[dict[str, A
     if skip is not None:
         _ran(config, skip)
     deadline = time.monotonic() + config.package.event_budget_seconds
-    _run_due(config, [(n, "deferred") for n in names], set(), deadline, results)
+    _run_due(config, [(n, DEFERRED) for n in names], set(), deadline, results)
     return results
 
 

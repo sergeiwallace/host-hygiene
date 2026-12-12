@@ -11,6 +11,8 @@ import pytest
 from conftest import TIME_SCALE, cli_json, run_cli
 
 from host_hygiene import owner
+from host_hygiene.classes import NestedWalk
+from host_hygiene.config import ClassConfig
 
 READ_SECONDS = 0.05 * TIME_SCALE
 SLACK_SECONDS = 1.5 * TIME_SCALE
@@ -76,23 +78,35 @@ def _pass(capsys, setup, *extra: str) -> tuple[dict, float]:
 
 
 def _by_class(value: dict) -> dict[str, dict]:
+    """The pass's class reports by name. A pass that resumes at a later class after the last
+    pass ran out of time reports only the classes it ran, so a loop over passes skips a pass
+    that did not run the class it reads."""
     return {item["class"]: item for item in value["classes"]}
 
 
 def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_later_class_runs(
     setup, children, capsys, slow_reads
 ):
+    """Each pass that stops short moves the cursor forward, so the walk ends and the later
+    class runs. The pass count is bounded by the tree, not by how fast the runner reads."""
     budget = 1.0 * TIME_SCALE
+    width = 60
     _write(setup, budget=budget, depth=4)
-    _live_wide_root(setup, children, 60)
+    _live_wide_root(setup, children, width)
 
     statuses = []
-    for _ in range(8):
+    reached: list[str] = []
+    for _ in range(width + 2):
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
-        statuses.append(_by_class(value)["later"]["status"])
+        reports = _by_class(value)
+        statuses.append(reports["later"]["status"])
         if statuses[-1] == "completed":
             break
+        following = reports["scratch"]["nested_scan"]["next"] if "scratch" in reports else None
+        if following is not None:
+            assert not reached or following["at"] > reached[-1], (reached, following)
+            reached.append(following["at"])
 
     assert statuses[-1] == "completed", statuses
 
@@ -110,7 +124,7 @@ def test_given_a_nested_scan_share_when_the_walk_outlasts_it_then_the_later_clas
     assert took < budget
     assert value["outcome"] == "completed"
     assert reports["scratch"]["status"] == "completed"
-    assert reports["scratch"]["refused"] == {"manifest/unknown": 1}
+    assert reports["scratch"]["refused"] == {"manifest/over-limit": 1}
     assert reports["scratch"]["nested_scan"]["status"] == "partial"
     assert reports["scratch"]["nested_scan"]["next"]["top"] == str(top)
     assert reports["later"]["status"] == "completed"
@@ -130,10 +144,12 @@ def test_given_dead_nested_roots_past_one_share_when_passes_repeat_then_every_on
     children.stop(leg)
 
     scans = []
-    for _ in range(15):
+    for _ in range(2 * len(dead) + 2):
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
-        scans.append(_by_class(value)["scratch"]["nested_scan"]["status"])
+        report = _by_class(value).get("scratch")
+        if report is not None:
+            scans.append(report["nested_scan"]["status"])
         if not any(path.exists() for path in dead):
             break
 
@@ -157,9 +173,11 @@ def test_given_a_dry_run_cut_by_the_share_when_the_next_runs_then_it_resumes_whe
     children.stop(leg)
 
     planned: list[str] = []
-    for _ in range(15):
+    for _ in range(2 * len(dead) + 2):
         value, _ = _pass(capsys, setup, "--dry-run")
-        report = _by_class(value)["scratch"]
+        report = _by_class(value).get("scratch")
+        if report is None:
+            continue
         planned.extend(report["plan"])
         if report["nested_scan"]["status"] == "complete":
             break
@@ -194,3 +212,50 @@ def test_given_an_invalid_nested_scan_share_then_config_check_refuses_it(setup, 
 
     assert code == 2
     assert "nested_scan_seconds must be a positive number" in err
+
+
+def test_given_a_share_shorter_than_one_directory_read_when_passes_repeat_then_each_advances(
+    setup, children, capsys, slow_reads
+):
+    """A slow disk can make one directory read outlast the whole share. Each pass must still
+    judge at least one entry the last pass did not, or the cursor never moves and the roots
+    past it are never reaped."""
+    _write(
+        setup, budget=3.0 * TIME_SCALE, depth=2, share=f"nested_scan_seconds = {0.3 * READ_SECONDS}"
+    )
+    top = _live_wide_root(setup, children, 6)
+    leg = children.start()
+    dead = [
+        owner.create_root(top / f"d{index:03d}", label="cx", pid=leg.pid, producer="test")
+        for index in range(6)
+    ]
+    children.stop(leg)
+
+    planned: list[str] = []
+    for _ in range(3 * len(dead)):
+        value, _ = _pass(capsys, setup, "--dry-run")
+        report = _by_class(value).get("scratch")
+        if report is None:
+            continue
+        planned.extend(report["plan"])
+        if report["nested_scan"]["status"] == "complete":
+            break
+
+    assert sorted(set(planned)) == sorted(str(path) for path in dead)
+
+
+def test_given_a_walk_cut_on_its_way_back_to_the_cursor_then_it_keeps_the_cursor(tmp_path):
+    """A pass can reach the nested walk with almost no time left, and the deadline can cut it
+    while it re-reads the directories down to its cursor. It must hand back the cursor it was
+    given, never the directory it stopped in, or the next pass starts over and the scan loses
+    every directory the earlier passes got through."""
+    top = tmp_path / "session"
+    for index in range(4):
+        (top / f"d{index:03d}").mkdir(parents=True)
+    resume = top / "d002"
+    klass = ClassConfig(name="scratch", kind="owner-root", nested_depth=2)
+
+    walk = NestedWalk(top, klass, time.monotonic(), resume, hard=time.monotonic())
+
+    assert list(walk) == []
+    assert walk.stopped_at == str(resume)

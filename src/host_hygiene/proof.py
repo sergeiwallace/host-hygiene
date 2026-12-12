@@ -26,7 +26,8 @@ _VANISHED = frozenset({errno.ENOENT, errno.ESRCH})
 _DENIED = frozenset({errno.EACCES, errno.EPERM})
 
 Residency = Literal["none", "resident", "unknown"]
-FlockState = Literal["none", "held", "unknown"]
+FlockState = Literal["none", "held", "unknown", "over-limit"]
+OVER_LIMIT = "over-limit"
 
 
 class SharingViolation(PermissionError):
@@ -112,6 +113,7 @@ class Candidate:
     identity: Identity | None = None
     parent_identity: Identity | None = None
     manifest: frozenset[Identity] | None = None
+    newest: float | None = None
 
     def __post_init__(self) -> None:
         path = Path(os.path.abspath(self.path))
@@ -148,39 +150,61 @@ def listing(
     return found
 
 
+@dataclass(frozen=True)
+class Unbound:
+    """Why a candidate could not be bound: ``over-limit`` when its tree holds more entries
+    than the limit, else ``unknown`` (a read error or the deadline)."""
+
+    reason: str
+
+
+class TreeOverLimit(Exception):
+    pass
+
+
+def _entry_stat(entry: os.DirEntry[str]) -> tuple[os.stat_result, Identity]:
+    info = os.lstat(entry.path)
+    if sys.platform == "win32":
+        return info, path_identity(entry.path)
+    return info, identity_of(info)
+
+
 def bind(
     candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT, deadline: float | None = None
-) -> Candidate | None:
-    """*candidate* with its identity and the manifest of every entry in its tree, or None when
-    the tree cannot be read in full, holds more than *limit* entries or *deadline* passes."""
+) -> Candidate | Unbound:
+    """*candidate* with its identity, the manifest of every entry in its tree and the newest
+    mtime among them, all read from one lstat per entry. Unbound when the tree cannot be read
+    in full, holds more than *limit* entries or *deadline* passes."""
     try:
         info = os.lstat(candidate.path)
         own = path_identity(candidate.path)
         parent = path_identity(candidate.path.parent)
     except OSError:
-        return None
+        return Unbound("unknown")
     manifest = {own}
+    newest = info.st_mtime
     if real_dir(info):
         stack = [str(candidate.path)]
         while stack:
             if past(deadline):
-                return None
+                return Unbound("unknown")
             try:
                 entries = listing(stack.pop(), deadline)
             except OSError:
-                return None
+                return Unbound("unknown")
             if entries is None:
-                return None
+                return Unbound("unknown")
             for entry in entries:
                 if past(deadline):
-                    return None
+                    return Unbound("unknown")
                 try:
-                    entry_info = os.lstat(entry.path)
-                    manifest.add(path_identity(entry.path))
+                    entry_info, identity = _entry_stat(entry)
                 except OSError:
-                    return None
+                    return Unbound("unknown")
+                manifest.add(identity)
                 if len(manifest) > limit:
-                    return None
+                    return Unbound(OVER_LIMIT)
+                newest = max(newest, entry_info.st_mtime)
                 if real_dir(entry_info):
                     stack.append(entry.path)
     return Candidate(
@@ -190,6 +214,7 @@ def bind(
         own,
         parent,
         frozenset(manifest),
+        newest,
     )
 
 
@@ -661,7 +686,7 @@ def tree_files(path: Path, limit: int, deadline: float | None = None) -> list[Pa
             except OSError:
                 return None
             if len(found) > limit:
-                return None
+                raise TreeOverLimit(path)
     return found
 
 
@@ -707,7 +732,10 @@ def _candidate_files(path: Path, limit: int, deadline: float | None = None) -> l
 
 
 def flock_state(path: Path, deadline: float | None = None) -> FlockState:
-    files = _candidate_files(path, FLOCK_FILE_LIMIT, deadline)
+    try:
+        files = _candidate_files(path, FLOCK_FILE_LIMIT, deadline)
+    except TreeOverLimit:
+        return OVER_LIMIT
     if files is None:
         return "unknown"
     if sys.platform == "win32":
@@ -903,7 +931,10 @@ if sys.platform == "win32":
         return "none"
 
     def _restart_manager_holders(path: Path) -> tuple[int, ...] | None:
-        files = _candidate_files(path, RESIDENCY_FILE_LIMIT)
+        try:
+            files = _candidate_files(path, RESIDENCY_FILE_LIMIT)
+        except TreeOverLimit:
+            return None
         if files is None:
             return None
         if not files:

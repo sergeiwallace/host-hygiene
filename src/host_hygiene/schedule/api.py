@@ -34,7 +34,16 @@ def pass_specs(config: Config) -> tuple[PassSpec, ...]:
         PassSpec(
             name=item.name,
             every_seconds=math.ceil(item.every_seconds),
-            argv=(sys.executable, "-m", "host_hygiene", "run", "--pass", item.name, *tail),
+            argv=(
+                sys.executable,
+                "-m",
+                "host_hygiene",
+                "run",
+                "--pass",
+                item.name,
+                "--scheduled",
+                *tail,
+            ),
             on_low_disk="low-disk" in item.on,
             on_logon=True,
             timeout_seconds=math.ceil(
