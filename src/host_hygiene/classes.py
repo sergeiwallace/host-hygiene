@@ -674,14 +674,17 @@ class AgeResidueClass:
         """Size *candidates* oldest first, by each entry's own mtime, until *deadline*.
 
         The counted entries are always the oldest prefix. A walk that stops at the deadline,
-        or meets an entry it could not read in full, is partial, and its total is a floor.
+        or meets an entry it could not read in full, is partial, and its total is a floor. An
+        entry whose age cannot be read leaves no true oldest prefix, so that walk counts nothing.
         """
         dated = []
         for candidate in candidates:
             try:
                 dated.append((os.lstat(candidate.path).st_mtime, str(candidate.path), candidate))
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError:
+                return BudgetWalk(partial=True)
         walk = BudgetWalk()
         for _, _, candidate in sorted(dated, key=lambda item: item[:2]):
             if time.monotonic() >= deadline:

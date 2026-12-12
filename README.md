@@ -285,7 +285,8 @@ complete walk. A walk cut short by its time, or one that meets an entry it canno
 full, sets `measured_partial` and `state = "unknown"`, never `under_budget`. The entries it
 counted are the oldest, so taking the oldest counted entries while the counted bytes alone
 exceed `max_bytes` removes a subset of what a complete walk would, and that is all it takes;
-the next pass walks again. A dry run or `apply = false` lists budget evictions in `plan` as
+the next pass walks again. An entry whose age cannot be read, for any reason but that it is
+gone, leaves no true oldest prefix, so that walk counts and evicts nothing. A dry run or `apply = false` lists budget evictions in `plan` as
 `would_remove` and removes nothing.
 
 ### Memory and swap

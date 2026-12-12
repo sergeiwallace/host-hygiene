@@ -295,3 +295,29 @@ def test_given_no_budget_floor_when_loaded_then_it_defaults_to_the_trim_or_age_f
     assert config.classes["trimmed"].budget_min_age_seconds == 7200
     assert config.classes["plain"].budget_min_age_seconds == 43200
     assert config.classes["plain"].budget_scan_seconds == 30
+
+
+def test_given_an_entry_whose_lstat_fails_when_the_budget_walks_then_unknown_and_nothing_evicted(
+    setup, capsys, monkeypatch
+):
+    hidden = entry(setup, "job-x", 12)
+    a = entry(setup, "job-a", 10)
+    b = entry(setup, "job-b", 9)
+    write(setup, max_bytes=sized(b))
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if os.fspath(path) == str(hidden):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    code, value = run(capsys, setup)
+
+    assert code == 0
+    assert a.exists() and b.exists()
+    budget = report_of(value)["budget"]
+    assert budget["measured_partial"] is True
+    assert budget["state"] == "unknown"
+    assert budget["evicted"] == 0
