@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.5"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.6"
 ```
 
 ## Releasing
@@ -129,6 +129,7 @@ roots = ["tmp"]
 grace_seconds = 60
 nested_depth = 0            # owner-root only: also take owner roots up to this many levels down
 nested_scan_max_entries = 200000  # owner-root only: entries one nested walk may read
+nested_scan_seconds = 30    # owner-root only: walk time per pass for finding nested roots
 live_budget_bytes = 2147483648  # owner-root only, optional: report a live root above this size
 live_budget_scan_seconds = 20   # owner-root only: walk time for all of the class's live roots
 
@@ -189,7 +190,16 @@ Class kinds:
   the depth limit as `owner/nested-unscanned`; each names the path. Since 0.2.4 the
   nested-owner proof fails closed on an unreadable owner record as `owner/nested-unscanned`
   (#26); since 0.2.5 a nested walk the pass deadline stops leaves the root deferred, see The
-  pass deadline. The proof runs again on
+  pass deadline. Since 0.2.6 the walk that finds nested roots stops after
+  `nested_scan_seconds` (default 30) in each pass, or at the pass deadline if that comes
+  first, and the classes after it run in the same pass. It goes through the top-level roots
+  in path order and each directory's entries in name order, and saves where it stopped in
+  `cursors/nested/<class>.json` under `state_dir`; the next pass starts there, so a tree too
+  large for one pass is covered over several. The class report's `nested_scan` reads
+  `complete` when the walk reached the last top-level root, else `partial` with the `next`
+  root and path. Top-level roots are candidates on every pass. A cursor file that cannot be
+  read is left as it is, named in `nested_scan.cursor`, and the walk starts from the first
+  root. The proof runs again on
   the quarantined tree before removal. With no `delete_veto` a dead chain goes in one pass.
   When a `delete_veto` command keeps a root while it sees deeper owner records, a dead chain
   clears one level per pass, deepest first, so a chain d levels deep is gone within d + 1

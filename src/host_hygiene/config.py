@@ -44,6 +44,7 @@ DEFAULT_EVENT_BUDGET_SECONDS = 120.0
 TERM_MARGIN_SECONDS = 30.0
 DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
 DEFAULT_NESTED_SCAN_MAX_ENTRIES = 200000
+DEFAULT_NESTED_SCAN_SECONDS = 30.0
 DEFAULT_MIN_AGE_SECONDS = 21600
 DEFAULT_BUDGET_SCAN_SECONDS = 30.0
 DEFAULT_VETO_BATCH = 200
@@ -104,6 +105,7 @@ CLASS_KEYS = {
         "grace_seconds",
         "nested_depth",
         "nested_scan_max_entries",
+        "nested_scan_seconds",
         "live_budget_bytes",
         "live_budget_scan_seconds",
     },
@@ -224,6 +226,7 @@ class ClassConfig:
     grace_seconds: float = 60.0
     nested_depth: int = 0
     nested_scan_max_entries: int = DEFAULT_NESTED_SCAN_MAX_ENTRIES
+    nested_scan_seconds: float = DEFAULT_NESTED_SCAN_SECONDS
     live_budget_bytes: int | None = None
     live_budget_scan_seconds: float = DEFAULT_LIVE_BUDGET_SCAN_SECONDS
     term_seconds: float = 10.0
@@ -731,6 +734,9 @@ def _class(
             check.add(f"{where}: nested_scan_max_entries must be a positive integer")
             bound = DEFAULT_NESTED_SCAN_MAX_ENTRIES
         values["nested_scan_max_entries"] = bound
+        values["nested_scan_seconds"] = _seconds(
+            check, raw, "nested_scan_seconds", DEFAULT_NESTED_SCAN_SECONDS, where, zero=False
+        )
         budget = raw.get("live_budget_bytes")
         if budget is not None and (
             isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0
