@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import ntpath
 import os
 import posixpath
@@ -22,7 +23,7 @@ from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT, AllowEntry
 KINDS = ("owner-root", "owner-process", "age-residue", "tool-command", "command")
 PATH_KINDS = ("owner-root", "owner-process", "age-residue")
 COMMAND_KINDS = ("tool-command", "command")
-REQUIREMENTS = ("not-resident", "no-flock", "visible")
+REQUIREMENTS = ("not-resident", "no-flock", "visible", "not-tmpdir")
 PLATFORMS = ("linux", "macos", "windows")
 SCHEDULERS = ("native", "hook")
 BUILTIN_EVENTS = (
@@ -33,6 +34,7 @@ BUILTIN_EVENTS = (
     "install",
     "pressure",
     "low-disk",
+    "memory-pressure",
     "manual",
 )
 MIN_AGE_FLOOR_SECONDS = 600
@@ -42,13 +44,25 @@ TERM_MARGIN_SECONDS = 30.0
 DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
 DEFAULT_NESTED_SCAN_MAX_ENTRIES = 200000
 DEFAULT_MIN_AGE_SECONDS = 21600
+DEFAULT_BUDGET_SCAN_SECONDS = 30.0
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 CONFIG_ENV = "HOST_HYGIENE_CONFIG"
 RUNTIME_PLACEHOLDERS = ("volume", "shortfall_bytes")
 
-TOP_KEYS = {"package", "volume", "pressure", "root", "class", "pass", "profile", "vars"}
+TOP_KEYS = {
+    "package",
+    "volume",
+    "pressure",
+    "memory",
+    "root",
+    "class",
+    "pass",
+    "profile",
+    "vars",
+}
+MEMORY_KEYS = {"available_min_pct", "swap_max_pct", "top_processes"}
 PACKAGE_KEYS = {
     "apply",
     "state_dir",
@@ -66,6 +80,7 @@ PACKAGE_KEYS = {
 VOLUME_KEYS = {"name", "path"}
 ROOT_KEYS = {"name", "path"}
 PRESSURE_KEYS = {
+    "trim_pct",
     "warn_pct",
     "act_pct",
     "critical_pct",
@@ -94,6 +109,10 @@ CLASS_KEYS = {
         "match",
         "exclude",
         "min_age_seconds",
+        "trim_min_age_seconds",
+        "max_bytes",
+        "budget_min_age_seconds",
+        "budget_scan_seconds",
         "require",
     },
     "tool-command": {
@@ -104,6 +123,7 @@ CLASS_KEYS = {
         "timeout_seconds",
         "volume",
         "busy_output",
+        "target",
     },
     "command": {"name", "kind", "apply", "run", "timeout_seconds"},
 }
@@ -112,12 +132,16 @@ PROFILE_KEYS = {
     "reason",
     "scheduler",
     "apply",
+    "pressure",
+    "memory",
     "remove_classes",
     "remove_passes",
     "class",
     "pass",
 }
 PROOF_KEYS = {"kind", "require"}
+TARGETS = ("act", "trim")
+OVERLAY_PRESSURE_KEYS = {"trim_pct"}
 REPLACED_KEYS = {"nested": "; nested is replaced by nested_depth, an integer of 0 or more"}
 
 
@@ -157,6 +181,7 @@ class Pressure:
     critical_pct: float = 95.0
     exit_margin_pct: float = 5.0
     time_to_full_minutes: float = 120.0
+    trim_pct: float | None = None
 
     @property
     def band(self) -> Band:
@@ -165,7 +190,19 @@ class Pressure:
             act_pct=self.act_pct,
             critical_pct=self.critical_pct,
             exit_margin_pct=self.exit_margin_pct,
+            trim_pct=self.trim_pct,
         )
+
+    @property
+    def trim_exit_pct(self) -> float | None:
+        return None if self.trim_pct is None else self.trim_pct - self.exit_margin_pct
+
+
+@dataclass(frozen=True)
+class Memory:
+    available_min_pct: float = 15.0
+    swap_max_pct: float = 50.0
+    top_processes: int = 5
 
 
 @dataclass(frozen=True)
@@ -183,11 +220,16 @@ class ClassConfig:
     match: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS
+    trim_min_age_seconds: float | None = None
+    max_bytes: int | None = None
+    budget_min_age_seconds: float | None = None
+    budget_scan_seconds: float = DEFAULT_BUDGET_SCAN_SECONDS
     require: tuple[str, ...] = ()
     run: tuple[str, ...] = ()
     timeout_seconds: float = 600.0
     volume: str | None = None
     busy_output: tuple[str, ...] = ()
+    target: str = "act"
 
 
 @dataclass(frozen=True)
@@ -211,6 +253,7 @@ class Config:
     profile: str | None = None
     platform: str | None = None
     vars: Mapping[str, str] = field(default_factory=dict)
+    memory: Memory | None = None
 
     def class_apply(self, klass: ClassConfig) -> bool:
         return self.package.apply if klass.apply is None else klass.apply
@@ -234,8 +277,10 @@ class Config:
             "event_budget_seconds": self.package.event_budget_seconds,
             "roots": {name: str(item.path) for name, item in self.roots.items()},
             "volumes": {item.name: str(item.path) for item in self.volumes},
+            "pressure": dataclasses.asdict(self.pressure),
+            "memory": None if self.memory is None else dataclasses.asdict(self.memory),
             "classes": {
-                name: {"kind": item.kind, "apply": self.class_apply(item)}
+                name: {"kind": item.kind, "apply": self.class_apply(item), **_tuning(item)}
                 for name, item in self.classes.items()
             },
             "passes": {
@@ -247,6 +292,24 @@ class Config:
                 for name, item in self.passes.items()
             },
         }
+
+
+TUNING_KEYS = (
+    "trim_min_age_seconds",
+    "max_bytes",
+    "budget_min_age_seconds",
+    "budget_scan_seconds",
+    "target",
+)
+
+
+def _tuning(klass: ClassConfig) -> dict[str, Any]:
+    defaults = ClassConfig(klass.name, klass.kind)
+    return {
+        key: getattr(klass, key)
+        for key in TUNING_KEYS
+        if key in CLASS_KEYS[klass.kind] and getattr(klass, key) != getattr(defaults, key)
+    }
 
 
 def default_path() -> Path:
@@ -411,6 +474,16 @@ def _merge_overlay(
             pass_by_name[raw.get("name")] = passes[-1]
         else:
             existing.update(raw)
+    if "pressure" in overlay:
+        tuned = check.keys(
+            overlay["pressure"], OVERLAY_PRESSURE_KEYS, f"[profile.{profile}.pressure]"
+        )
+        base = document.get("pressure", {})
+        merged["pressure"] = {**(base if isinstance(base, dict) else {}), **tuned}
+    if "memory" in overlay:
+        tuned = check.keys(overlay["memory"], MEMORY_KEYS, f"[profile.{profile}.memory]")
+        base = document.get("memory", {})
+        merged["memory"] = {**(base if isinstance(base, dict) else {}), **tuned}
     merged["class"] = classes
     merged["pass"] = passes
     return merged, overlay
@@ -553,6 +626,27 @@ def _pressure(check: _Checker, raw: object) -> Pressure:
     return pressure
 
 
+def _memory(check: _Checker, raw: object) -> Memory | None:
+    if raw is None:
+        return None
+    table = check.keys(raw, MEMORY_KEYS, "[memory]")
+    values: dict[str, Any] = {}
+    for key in ("available_min_pct", "swap_max_pct"):
+        if key in table:
+            value = table[key]
+            if not _number(value) or not 0 <= value <= 100:
+                check.add(f"[memory] {key} must be a number from 0 to 100")
+                continue
+            values[key] = float(value)
+    if "top_processes" in table:
+        count = table["top_processes"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            check.add("[memory] top_processes must be an integer of 0 or more")
+        else:
+            values["top_processes"] = count
+    return Memory(**values)
+
+
 def _seconds(check: _Checker, raw: dict, key: str, default: float, where: str, *, zero: bool):
     value = raw.get(key, default)
     if not _number(value) or value < 0 or (value == 0 and not zero):
@@ -643,6 +737,21 @@ def _class(
             check.add(f"{where}: min_age_seconds must be at least {MIN_AGE_FLOOR_SECONDS}")
             age = DEFAULT_MIN_AGE_SECONDS
         values["min_age_seconds"] = float(age)
+        values["trim_min_age_seconds"] = _age_floor(check, raw, "trim_min_age_seconds", where)
+        budget = raw.get("max_bytes")
+        if budget is not None and (
+            isinstance(budget, bool) or not isinstance(budget, int) or budget < 1
+        ):
+            check.add(f"{where}: max_bytes must be a positive integer")
+            budget = None
+        values["max_bytes"] = budget
+        floor = _age_floor(check, raw, "budget_min_age_seconds", where)
+        if floor is None:
+            floor = values["trim_min_age_seconds"] or values["min_age_seconds"]
+        values["budget_min_age_seconds"] = floor
+        values["budget_scan_seconds"] = _seconds(
+            check, raw, "budget_scan_seconds", DEFAULT_BUDGET_SCAN_SECONDS, where, zero=False
+        )
     if kind in COMMAND_KINDS:
         run = raw.get("run")
         if not _strings(run) or not run:
@@ -659,10 +768,27 @@ def _class(
                 check.add(f"{where}: volume {volume!r} names no [[volume]]")
             values["volume"] = volume if isinstance(volume, str) else None
             values["busy_output"] = _busy_output(check, raw.get("busy_output", []), where)
+            target = raw.get("target", "act")
+            if target not in TARGETS:
+                check.add(f"{where}: target must be one of {', '.join(TARGETS)}")
+                target = "act"
+            elif target == "trim" and volume is None:
+                check.add(f'{where}: target = "trim" needs a volume key naming a [[volume]]')
+            values["target"] = target
         values["timeout_seconds"] = _seconds(
             check, raw, "timeout_seconds", 600.0, where, zero=False
         )
     return ClassConfig(**values)
+
+
+def _age_floor(check: _Checker, raw: dict[str, Any], key: str, where: str) -> float | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not _number(value) or value < MIN_AGE_FLOOR_SECONDS:
+        check.add(f"{where}: {key} must be at least {MIN_AGE_FLOOR_SECONDS}")
+        return None
+    return float(value)
 
 
 def _busy_output(check: _Checker, value: object, where: str) -> tuple[str, ...]:
@@ -734,6 +860,7 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
     roots = _locations(check, document.get("root"), "[[root]]", ROOT_KEYS, expand)
     root_names = {item.name for item in roots}
     pressure = _pressure(check, document.get("pressure"))
+    memory = _memory(check, document.get("memory"))
     classes: dict[str, ClassConfig] = {}
     for raw in check.tables(document.get("class"), "[[class]]"):
         klass = _class(check, raw, root_names, {v.name for v in volumes}, expand)
@@ -742,6 +869,10 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         if klass.name in classes:
             check.add(f"[[class]]: duplicate name {klass.name!r}")
         classes[klass.name] = klass
+    if pressure.trim_pct is None:
+        for klass in classes.values():
+            if klass.target == "trim":
+                check.add(f'[[class]] {klass.name!r}: target = "trim" needs [pressure] trim_pct')
     passes: dict[str, PassConfig] = {}
     for raw in check.tables(document.get("pass"), "[[pass]]"):
         item = _pass(check, raw, list(classes))
@@ -775,6 +906,7 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         profile=profile,
         platform=overlay.get("platform") if overlay else None,
         vars=dict(variables),
+        memory=memory,
     )
 
 

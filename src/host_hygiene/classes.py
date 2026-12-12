@@ -18,7 +18,7 @@ from typing import Any
 
 import psutil
 
-from host_hygiene import measure, owner, process, proof, state
+from host_hygiene import measure, owner, policy, process, proof, state
 from host_hygiene.config import ClassConfig, Config
 from host_hygiene.delete import QUARANTINE_DIR, allocated_bytes
 from host_hygiene.proof import (
@@ -130,6 +130,7 @@ class RunContext:
     readings: dict[str, measure.Reading] = field(default_factory=dict)
     deadline: float | None = None
     _snapshot: ResidencySnapshot | None = None
+    _tmpdirs: TmpdirSnapshot | None = None
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
     event_bound: bool = False
@@ -155,6 +156,15 @@ class RunContext:
 
     def processes_changed(self) -> None:
         self._snapshot = None
+        self._tmpdirs = None
+
+    def tmpdirs(self) -> TmpdirSnapshot:
+        if self._tmpdirs is None:
+            self._tmpdirs = self.fresh_tmpdirs()
+        return self._tmpdirs
+
+    def fresh_tmpdirs(self) -> TmpdirSnapshot:
+        return TmpdirSnapshot.take(self.config.package.residency_unreadable_allow)
 
     def keep_exe(self) -> frozenset[str]:
         if self._keep_exe is None:
@@ -167,6 +177,22 @@ class RunContext:
                 if item.name == volume:
                     self.readings[volume] = measure.read(item.path)
         return self.readings.get(volume)
+
+    def reread(self, volume: str) -> measure.Reading | None:
+        self.readings.pop(volume, None)
+        return self.reading(volume)
+
+    def volume_of(self, path: Path) -> str | None:
+        """The first [[volume]] whose reading is on *path*'s device (``st_dev``)."""
+        try:
+            device = os.stat(path).st_dev
+        except OSError:
+            return None
+        for item in self.config.volumes:
+            reading = self.reading(item.name)
+            if reading is not None and reading.device == device:
+                return item.name
+        return None
 
 
 @dataclass
@@ -184,6 +210,8 @@ class ClassReport:
     plan: list[str] = field(default_factory=list)
     command: dict[str, Any] | None = None
     over_budget: list[dict[str, Any]] | None = None
+    trim: dict[str, Any] | None = None
+    budget: dict[str, Any] | None = None
 
     def record(self, outcome: Outcome) -> None:
         if outcome.action == "planned":
@@ -215,6 +243,8 @@ class ClassReport:
             "details": self.details,
             "command": self.command,
             **({} if self.over_budget is None else {"over_budget": self.over_budget}),
+            **({} if self.trim is None else {"trim": self.trim}),
+            **({} if self.budget is None else {"budget": self.budget}),
         }
 
 
@@ -442,6 +472,8 @@ def tree_size(path: Path, deadline: float) -> TreeSize:
     except OSError:
         return TreeSize(0, {}, True)
     total = allocated_bytes(top)
+    if not real_dir(top):
+        return TreeSize(total, {}, False)
     children: dict[str, int] = {}
     stack: list[tuple[str, str | None]] = [(str(path), None)]
     partial = False
@@ -569,12 +601,105 @@ def compile_patterns(patterns: Iterable[str]) -> re.Pattern[str] | None:
     return re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns))
 
 
+TRIM_ACTIVE = "active"
+
+
+@dataclass
+class BudgetWalk:
+    counted: list[tuple[Candidate, int]] = field(default_factory=list)
+    bytes: int = 0
+    partial: bool = False
+
+
+@dataclass(frozen=True)
+class TrimRoot:
+    volume: str | None
+    state: str
+
+    @property
+    def active(self) -> bool:
+        return self.state == TRIM_ACTIVE
+
+
 class AgeResidueClass:
     def __init__(self, klass: ClassConfig) -> None:
         self.klass = klass
         self.name = klass.name
         self._match = compile_patterns(klass.match)
         self._keep = compile_patterns(klass.exclude)
+        self._newest: dict[Path, float | None] = {}
+
+    def newest(self, path: Path) -> float | None:
+        if path not in self._newest:
+            self._newest[path] = _newest_mtime(path)
+        return self._newest[path]
+
+    @property
+    def trim_floor(self) -> float | None:
+        floor = self.klass.trim_min_age_seconds
+        return None if floor is None else min(floor, self.klass.min_age_seconds)
+
+    def trim_roots(self, ctx: RunContext) -> dict[str, TrimRoot] | None:
+        """Each root's trim state, or None when the class or the config has no trim tier."""
+        trim_pct = ctx.config.pressure.trim_pct
+        if trim_pct is None or self.trim_floor is None:
+            return None
+        found = {}
+        for name in self.klass.roots:
+            if name not in ctx.config.roots:
+                continue
+            volume = ctx.volume_of(ctx.config.roots[name].path)
+            if volume is None:
+                found[name] = TrimRoot(None, "trim/no-volume")
+                continue
+            value = policy.used_pct(ctx.reading(volume))
+            if value is None:
+                state = "trim/unknown-reading"
+            else:
+                state = TRIM_ACTIVE if value >= trim_pct else "trim/below-trim"
+            found[name] = TrimRoot(volume, state)
+        return found
+
+    def trim_json(self, roots: dict[str, TrimRoot]) -> dict[str, Any]:
+        active = any(item.active for item in roots.values())
+        return {
+            "active": active,
+            "min_age_seconds": self.trim_floor if active else self.klass.min_age_seconds,
+            "roots": {
+                name: {"volume": item.volume, "state": item.state} for name, item in roots.items()
+            },
+        }
+
+    def budget_walk(self, candidates: Iterable[Candidate], deadline: float) -> BudgetWalk:
+        """Size *candidates* oldest first, by each entry's own mtime, until *deadline*.
+
+        The counted entries are always the oldest prefix. A walk that stops at the deadline,
+        or meets an entry it could not read in full, is partial, and its total is a floor. An
+        entry whose age cannot be read leaves no true oldest prefix, so that walk counts nothing.
+        """
+        dated = []
+        for candidate in candidates:
+            try:
+                dated.append((os.lstat(candidate.path).st_mtime, str(candidate.path), candidate))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return BudgetWalk(partial=True)
+        walk = BudgetWalk()
+        for _, _, candidate in sorted(dated, key=lambda item: item[:2]):
+            if time.monotonic() >= deadline:
+                walk.partial = True
+                break
+            size = tree_size(candidate.path, deadline)
+            walk.counted.append((candidate, size.bytes))
+            walk.bytes += size.bytes
+            walk.partial = walk.partial or size.partial
+        return walk
+
+    def trim_only(self, path: Path, now: float) -> bool:
+        """Whether *path* is eligible only through the trim floor, not by min_age_seconds."""
+        newest = self.newest(path)
+        return newest is not None and now - newest < self.klass.min_age_seconds
 
     def _selected(self, name: str) -> bool:
         if self._match is None or self._match.match(name) is None:
@@ -594,13 +719,15 @@ class AgeResidueClass:
         *,
         path: Path | None = None,
         snapshot: ResidencySnapshot | None = None,
+        min_age: float | None = None,
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = _newest_mtime(where)
+            newest = self.newest(where)
             if newest is None:
                 return refused("age", "unknown")
-            if ctx.now - newest < self.klass.min_age_seconds:
+            floor = self.klass.min_age_seconds if min_age is None else min_age
+            if ctx.now - newest < floor:
                 return refused("age", "too-young")
         refusal = _residency_and_flock(
             where,
@@ -608,6 +735,9 @@ class AgeResidueClass:
             residency="not-resident" in self.klass.require,
             flock="no-flock" in self.klass.require,
         )
+        if refusal is None and "not-tmpdir" in self.klass.require:
+            markers = ctx.tmpdirs() if path is None else ctx.fresh_tmpdirs()
+            refusal = markers.check(candidate.path)
         return refusal or PROVED
 
 
@@ -631,17 +761,33 @@ def _normal(path: str) -> str:
     return os.path.normcase(resolved) if sys.platform == "win32" else resolved
 
 
-def _marked(proc: psutil.Process, root: Path) -> bool | None:
+TMPDIR_NAMES = ("TMPDIR", "TEMP", "TMP")
+
+
+def _markers(proc: psutil.Process, names: Iterable[str]) -> tuple[str, ...] | None:
+    """The normalised temp-dir variables *names* of *proc*: none when it is gone or a zombie
+    (which holds no environment and no files), None when its environment cannot be read."""
     try:
         environment = proc.environ()
     except psutil.NoSuchProcess:
-        return False
+        return ()
     except (psutil.Error, OSError):
-        return None
-    wanted = _normal(str(root))
-    return any(
-        environment.get(name) and _normal(environment[name]) == wanted for name in _marker_names()
-    )
+        return () if _zombie(proc) else None
+    return tuple(_normal(environment[name]) for name in names if environment.get(name))
+
+
+def _zombie(proc: psutil.Process) -> bool:
+    try:
+        return proc.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return False
+
+
+def _marked(proc: psutil.Process, root: Path) -> bool | None:
+    found = _markers(proc, _marker_names())
+    return None if found is None else _normal(str(root)) in found
 
 
 def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
@@ -651,15 +797,44 @@ def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
     for proc in proof.PROCESS_SOURCE():
         if proc.pid == own or _same_user(proc) is not True:
             continue
-        try:
-            environment = proc.environ()
-        except (psutil.Error, OSError):
-            continue
-        for name in _marker_names():
-            value = environment.get(name)
-            if value and _normal(value) in wanted:
-                found[wanted[_normal(value)]].add(proc.pid)
+        for value in _markers(proc, _marker_names()) or ():
+            if value in wanted:
+                found[wanted[value]].add(proc.pid)
     return found
+
+
+@dataclass(frozen=True)
+class TmpdirSnapshot:
+    """Every same-user process's TMPDIR, TEMP and TMP, this one's included, and the pids whose
+    environment could not be read. A process the residency allow list trusts is skipped for both."""
+
+    markers: tuple[str, ...]
+    unreadable: tuple[int, ...]
+
+    @classmethod
+    def take(cls, allow: tuple[proof.AllowEntry, ...] = ()) -> TmpdirSnapshot:
+        own = os.getpid()
+        table = {proc.pid: proc for proc in proof.PROCESS_SOURCE()}
+        markers = [_normal(os.environ[name]) for name in TMPDIR_NAMES if os.environ.get(name)]
+        unreadable: list[int] = []
+        for proc in table.values():
+            same = None if proc.pid == own else _same_user(proc)
+            if proc.pid == own or same is False:
+                continue
+            found = None if same is None else _markers(proc, TMPDIR_NAMES)
+            if found is not None:
+                markers.extend(found)
+            elif not proof._allowed(proc, allow, table):
+                unreadable.append(proc.pid)
+        return cls(tuple(markers), tuple(unreadable))
+
+    def check(self, path: Path) -> ProofResult | None:
+        root = _normal(str(path))
+        if any(proof._inside(marker, root) for marker in self.markers):
+            return refused("tmpdir", "in-use")
+        if self.unreadable:
+            return refused("tmpdir", "unknown")
+        return None
 
 
 class OwnerProcessClass:
@@ -749,8 +924,11 @@ class OwnerProcessClass:
         return PROVED
 
 
-def shortfall_bytes(reading: measure.Reading, config: Config) -> int:
+def shortfall_bytes(reading: measure.Reading, config: Config, exit_pct: float | None = None) -> int:
+    """Bytes to free to fall to *exit_pct* (default ``act_pct - exit_margin_pct``)."""
     target = config.pressure.act_pct - config.pressure.exit_margin_pct
+    if exit_pct is not None:
+        target = exit_pct
     total = reading.bytes_used + reading.bytes_avail
     return max(0, math.ceil(reading.bytes_used - target / 100.0 * total))
 
@@ -784,10 +962,18 @@ class ToolCommandClass:
                 report.reason = "no-reading" if reading is None else reading.reason
                 return report
             volume_path = reading.path
-            shortfall = shortfall_bytes(reading, ctx.config)
-            if shortfall == 0:
-                report.status = "skipped-not-needed"
-                return report
+            pressure = ctx.config.pressure
+            if self.klass.target == "trim":
+                value = policy.used_pct(reading)
+                if pressure.trim_pct is None or value is None or value < pressure.trim_pct:
+                    report.status = "skipped-not-needed"
+                    return report
+                shortfall = shortfall_bytes(reading, ctx.config, pressure.trim_exit_pct)
+            else:
+                shortfall = shortfall_bytes(reading, ctx.config)
+                if shortfall == 0:
+                    report.status = "skipped-not-needed"
+                    return report
         argv = render_tool_argv(self.klass.run, volume=volume_path, shortfall=shortfall)
         report.command = {"argv": argv}
         if ctx.dry_run or not ctx.config.class_apply(self.klass):

@@ -63,7 +63,7 @@ class LinuxBackend(Backend):
             f"Description={prefix} pass {spec.name} schedule\n"
             "\n"
             "[Timer]\n"
-            "OnBootSec=2min\n"
+            "OnActiveSec=2min\n"
             f"OnUnitActiveSec={spec.every_seconds}s\n"
             "Persistent=true\n"
             f"RandomizedDelaySec={delay}s\n"

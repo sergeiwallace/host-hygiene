@@ -24,7 +24,9 @@ from host_hygiene.classes import (
 )
 from host_hygiene.config import Config
 from host_hygiene.proof import (
+    Candidate,
     Outcome,
+    ProofResult,
     Visibility,
     bind,
     refused,
@@ -38,6 +40,7 @@ PRESSURE_STATE_FILE = "pressure-state.json"
 HISTORY_WINDOW_SECONDS = 3600
 PURGE_KINDS = ("owner-root", "age-residue")
 NOTIFY_TIMEOUT_SECONDS = 120.0
+MEMORY_EVENT = "memory-pressure"
 
 
 def history_root(config: Config) -> Path:
@@ -64,6 +67,7 @@ class PassResult:
     residency_unknown: dict[str, Any] | None = None
     event_deadline: bool = False
     over_budget_notice: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -85,7 +89,12 @@ class PassResult:
             "residency_unknown": self.residency_unknown,
             "event_deadline": self.event_deadline,
             "over_budget_notice": self.over_budget_notice,
+            "memory": self.memory,
         }
+
+    @property
+    def memory_pressure(self) -> bool:
+        return bool(self.memory and self.memory.get("pressure"))
 
 
 def _load_pressure_state(config: Config) -> dict[str, Any]:
@@ -117,6 +126,7 @@ class Measured:
     rows: list[dict]
     pressured: bool
     measured_pressure: bool
+    memory: dict[str, Any] | None = None
 
 
 def _measure(config: Config, now: float) -> Measured:
@@ -126,6 +136,8 @@ def _measure(config: Config, now: float) -> Measured:
     measured_pressure = False
     previous = _load_pressure_state(config)
     state = {}
+    exit_pct = config.pressure.trim_exit_pct
+    trim_exit = {} if exit_pct is None else {"trim_exit_pct": exit_pct}
     for volume in config.volumes:
         reading = measure.read(volume.path)
         readings[volume.name] = reading
@@ -149,10 +161,24 @@ def _measure(config: Config, now: float) -> Measured:
                 **reading.as_json(),
                 "tier": tier.tier.value,
                 "time_to_full_seconds": ttf,
+                **trim_exit,
             }
         )
     _save_pressure_state(config, state)
-    return Measured(readings, rows, pressured, measured_pressure)
+    return Measured(readings, rows, pressured, measured_pressure, _memory(config))
+
+
+def _memory(config: Config) -> dict[str, Any] | None:
+    """The pass's memory reading, with ``pressure`` set when available memory is below its
+    floor or used swap above its ceiling. An unknown reading is never pressure."""
+    limits = config.memory
+    if limits is None:
+        return None
+    reading = measure.read_memory(limits.top_processes)
+    pressure = reading.status == "ok" and (
+        reading.available_pct < limits.available_min_pct or reading.swap_pct > limits.swap_max_pct
+    )
+    return {**reading.as_json(), "pressure": pressure}
 
 
 @dataclass
@@ -206,25 +232,20 @@ def _path_class(
         if ctx.expired():
             _deferred(ctx, report, len(found_all) - position)
             return _done_prefix(ordered, done, after)
-        candidate = bind(found, limit=ctx.config.package.manifest_limit)
-        if candidate is None:
-            report.record(Outcome(str(found.path), refused("manifest", "unknown"), "kept"))
-            done.add(str(found.path))
-            continue
-        proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot())
-        proof = under_visibility(proof, ctx.visibility)
+        candidate, proof = _bound_proof(engine, ctx, found)
         if proof.proved:
             proved.append(candidate)
-        else:
-            report.record(Outcome(str(candidate.path), proof, "kept"))
-            done.add(str(candidate.path))
-            if report.over_budget is not None and (proof.stage, proof.reason) == (
-                "owner",
-                "alive",
-            ):
-                found_over = engine.over_budget(candidate, ctx)
-                if found_over is not None:
-                    report.over_budget.append(found_over)
+            continue
+        report.record(Outcome(str(found.path), proof, "kept"))
+        done.add(str(found.path))
+        if (
+            candidate is not None
+            and report.over_budget is not None
+            and (proof.stage, proof.reason) == ("owner", "alive")
+        ):
+            found_over = engine.over_budget(candidate, ctx)
+            if found_over is not None:
+                report.over_budget.append(found_over)
     vetoed = delete.veto(
         [str(c.path) for c in proved],
         ctx.config.package.delete_veto,
@@ -238,12 +259,199 @@ def _path_class(
         if str(candidate.path) in vetoed:
             report.record(Outcome(str(candidate.path), refused("veto", "kept-by-veto"), "kept"))
             continue
-
-        def reprove(path: Path, candidate=candidate):
-            return under_visibility(engine.prove(candidate, ctx, path=path), ctx.visibility)
-
-        report.record(delete.reclaim(candidate, reprove, apply=apply))
+        report.record(_reclaim_one(engine, ctx, candidate, apply))
     return None
+
+
+def _bound_proof(
+    engine: Any, ctx: RunContext, found: Candidate, **floor: float | None
+) -> tuple[Candidate | None, ProofResult]:
+    candidate = bind(found, limit=ctx.config.package.manifest_limit)
+    if candidate is None:
+        return None, refused("manifest", "unknown")
+    proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot(), **floor)
+    return candidate, under_visibility(proof, ctx.visibility)
+
+
+def _reclaim_one(engine: Any, ctx: RunContext, candidate: Candidate, apply: bool) -> Outcome:
+    def reprove(path: Path) -> ProofResult:
+        return under_visibility(engine.prove(candidate, ctx, path=path), ctx.visibility)
+
+    return delete.reclaim(candidate, reprove, apply=apply)
+
+
+class _TrimStop:
+    """Whether a trim volume has fallen below the trim exit, re-read after each removal."""
+
+    def __init__(self, ctx: RunContext) -> None:
+        self.ctx = ctx
+        self.stale: set[str] = set()
+        self.stopped: set[str] = set()
+
+    def changed(self) -> None:
+        self.stale = {item.name for item in self.ctx.config.volumes}
+
+    def below_exit(self, volume: str) -> bool:
+        if volume in self.stopped:
+            return True
+        if volume in self.stale:
+            self.stale.discard(volume)
+            reading = self.ctx.reread(volume)
+        else:
+            reading = self.ctx.reading(volume)
+        value = policy.used_pct(reading)
+        exit_pct = self.ctx.config.pressure.trim_exit_pct
+        if value is None or exit_pct is None or value < exit_pct:
+            self.stopped.add(volume)
+            return True
+        return False
+
+
+def _flush(report: ClassReport, kept: dict[str, ProofResult]) -> None:
+    for path in sorted(kept):
+        report.record(Outcome(path, kept[path], "kept"))
+    kept.clear()
+
+
+def _age_class(
+    engine: AgeResidueClass, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
+) -> str | None:
+    """An age-residue class with a trim floor or a budget.
+
+    Trim roots take candidates at the trim floor, oldest first, and a trim-only candidate
+    stops once its volume reads below the trim exit. Then the budget sizes what is left and
+    takes the oldest entries past the budget floor until the class is under max_bytes. The
+    order is by age, so a class cut short restarts next pass rather than resuming.
+    """
+    trim = engine.trim_roots(ctx)
+    if trim is None and engine.klass.max_bytes is None:
+        return _path_class(engine, ctx, report, apply, after)
+    if trim is not None:
+        report.trim = engine.trim_json(trim)
+    roots = ctx.config.roots
+    active = {roots[name].path: item.volume for name, item in (trim or {}).items() if item.active}
+    found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
+    kept: dict[str, ProofResult] = {}
+    proved = []
+    for position, found in enumerate(found_all):
+        if ctx.expired():
+            _flush(report, kept)
+            _deferred(ctx, report, len(found_all) - position)
+            return None
+        floor = engine.trim_floor if found.root in active else None
+        candidate, proof = _bound_proof(engine, ctx, found, min_age=floor)
+        if proof.proved:
+            proved.append(candidate)
+        else:
+            kept[str(found.path)] = proof
+    proved.sort(key=lambda c: (engine.newest(c.path) or 0.0, str(c.path)))
+    vetoed = delete.veto(
+        [str(c.path) for c in proved],
+        ctx.config.package.delete_veto,
+        deadline=ctx.command_deadline(),
+    )
+    stop = _TrimStop(ctx)
+    gone: set[str] = set()
+    for position, candidate in enumerate(proved):
+        if ctx.expired():
+            _flush(report, kept)
+            _deferred(ctx, report, len(proved) - position)
+            return None
+        path = str(candidate.path)
+        if path in vetoed:
+            kept[path] = refused("veto", "kept-by-veto")
+            continue
+        volume = active.get(candidate.root)
+        if (
+            volume is not None
+            and engine.trim_only(candidate.path, ctx.now)
+            and stop.below_exit(volume)
+        ):
+            kept[path] = refused("trim", "below-exit")
+            continue
+        outcome = _reclaim_one(engine, ctx, candidate, apply)
+        report.record(outcome)
+        if outcome.reclaimed:
+            stop.changed()
+        if outcome.reclaimed or outcome.action == "planned":
+            gone.add(path)
+    if engine.klass.max_bytes is not None:
+        remaining = [c for c in found_all if str(c.path) not in gone]
+        _budget(engine, ctx, report, apply, remaining, kept)
+    _flush(report, kept)
+    return None
+
+
+BUDGET_EVICTABLE = {("age", "too-young"), ("trim", "below-exit")}
+
+
+def _budget(
+    engine: AgeResidueClass,
+    ctx: RunContext,
+    report: ClassReport,
+    apply: bool,
+    remaining: list[Candidate],
+    kept: dict[str, ProofResult],
+) -> None:
+    """Take the oldest counted entries, each past the budget floor and proved, while the
+    counted bytes exceed max_bytes. A partial walk counts a floor of the true total over the
+    same oldest-first order, so what it takes is a subset of what a full walk would."""
+    klass = engine.klass
+    deadline = time.monotonic() + klass.budget_scan_seconds
+    if ctx.deadline is not None:
+        deadline = min(deadline, ctx.deadline)
+    walk = engine.budget_walk(remaining, deadline)
+    total = walk.bytes
+    chosen: list[tuple[Candidate, int]] = []
+    for found, size in walk.counted:
+        if total <= klass.max_bytes:
+            break
+        path = str(found.path)
+        if path not in kept or (kept[path].stage, kept[path].reason) not in BUDGET_EVICTABLE:
+            continue
+        candidate, proof = _bound_proof(engine, ctx, found, min_age=klass.budget_min_age_seconds)
+        if not proof.proved:
+            kept[path] = proof
+            continue
+        chosen.append((candidate, size))
+        total -= size
+    vetoed = delete.veto(
+        [str(c.path) for c, _ in chosen],
+        ctx.config.package.delete_veto,
+        deadline=ctx.command_deadline(),
+    )
+    evicted = planned = 0
+    for position, (candidate, size) in enumerate(chosen):
+        path = str(candidate.path)
+        if ctx.expired():
+            _deferred(ctx, report, len(chosen) - position)
+            total += sum(size for _, size in chosen[position:])
+            break
+        if path in vetoed:
+            kept[path] = refused("veto", "kept-by-veto")
+            total += size
+            continue
+        kept.pop(path, None)
+        outcome = _reclaim_one(engine, ctx, candidate, apply)
+        report.record(outcome)
+        if outcome.reclaimed:
+            evicted += 1
+        elif outcome.action == "planned":
+            planned += 1
+        else:
+            total += size
+    if walk.partial:
+        state = "unknown"
+    else:
+        state = "under_budget" if total <= klass.max_bytes else "over_budget"
+    report.budget = {
+        "max_bytes": klass.max_bytes,
+        "measured_bytes": walk.bytes,
+        "measured_partial": walk.partial,
+        "state": state,
+        "evicted": evicted,
+        "would_evict": planned,
+    }
 
 
 def _broker_timed_out(outcome: Outcome) -> bool:
@@ -293,7 +501,9 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     try:
         if isinstance(engine, OwnerProcessClass):
             _process_class(engine, ctx, report, apply)
-        elif isinstance(engine, OwnerRootClass | AgeResidueClass):
+        elif isinstance(engine, AgeResidueClass):
+            resume = _age_class(engine, ctx, report, apply, after)
+        elif isinstance(engine, OwnerRootClass):
             resume = _path_class(engine, ctx, report, apply, after)
     except OSError as error:
         report.status = "failing"
@@ -466,6 +676,7 @@ def _locked_pass(
     now = time.time()
     measured = _measure(config, now)
     result.volumes = measured.rows
+    result.memory = measured.memory
     if outcome == "held":
         result.outcome, result.reason = outcome, reason
         result.pressure = measured.measured_pressure
@@ -516,8 +727,11 @@ def run_pass(
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
         _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
-    if follow_pressure and not dry_run and result.pressure and trigger != "pressure":
+    if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 
-        events.on_event("pressure", config=config, source=f"pass:{pass_name}")
+        if result.pressure and trigger != "pressure":
+            events.on_event("pressure", config=config, source=f"pass:{pass_name}")
+        if result.memory_pressure and trigger != MEMORY_EVENT:
+            events.on_event(MEMORY_EVENT, config=config, source=f"pass:{pass_name}")
     return result

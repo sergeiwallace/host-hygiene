@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.12"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.0"
 ```
 
 ## Releasing
@@ -51,7 +51,9 @@ host-hygiene run --pass fast --dry-run --config examples/host-hygiene.toml
 A dry run prints the plan (`would_remove`, and the reason each kept path was kept) and deletes
 nothing: it fires no `pressure` event, and its `pressure` field shows whether a real run would
 have fired one. The template ships with `apply = false`, so even a real run only plans until
-you turn `apply` on.
+you turn `apply` on. It also ships the 0.2.0 proactive settings enabled: the trim tier from 70
+percent (`trim_pct`), a 20 GiB budget and a 2 hour trim floor on `tmp-residue`, an hourly
+`uv-cache-trim` pass, and a `[memory]` table whose `memory-pressure` event runs the fast pass.
 
 Without `--config`, the config is read from `HOST_HYGIENE_CONFIG`, else from the platform's
 user config directory (`host-hygiene.toml` under `platformdirs.user_config_dir`).
@@ -101,11 +103,17 @@ name = "tmp"
 path = "{tmp}"
 
 [pressure]                  # percent used, per volume
+trim_pct = 70               # optional, below warn_pct: the trim tier, see The trim tier
 warn_pct = 80
 act_pct = 90
 critical_pct = 95
 exit_margin_pct = 5
 time_to_full_minutes = 120
+
+[memory]                    # optional: the memory dimension, see Memory and swap
+available_min_pct = 15
+swap_max_pct = 50
+top_processes = 5
 
 [[root]]                    # a directory classes may clean inside
 name = "tmp"
@@ -132,6 +140,12 @@ time_budget_seconds = 300   # when it runs out the rest is deferred and resumed 
 platform = "linux"          # linux | macos | windows
 remove_classes = []
 remove_passes = []
+
+[profile.example-host.pressure]
+trim_pct = 60               # an overlay may set trim_pct, and no other [pressure] key
+
+[profile.example-host.memory]
+swap_max_pct = 30           # an overlay may set any [memory] key
 ```
 
 Class kinds:
@@ -191,10 +205,17 @@ Class kinds:
   residency alone keeps the root. One pid is signalled at a time; there is no group signal.
 - `age-residue` removes entries matching `match` (and not `exclude`) older than
   `min_age_seconds` (at least 600). It must list its proofs in `require`, from `not-resident`,
-  `no-flock` and `visible`. `no-flock` probes every file in a directory candidate, and a
+  `no-flock`, `visible` and `not-tmpdir`. `not-tmpdir` (new in 0.2.0) keeps a candidate while
+  any same-user process has `TMPDIR`, `TEMP` or `TMP` equal to the candidate or inside it
+  (`tmpdir/in-use`), so the idle temp dir of a running session is never removed for its age.
+  A same-user process whose environment cannot be read keeps every candidate as
+  `tmpdir/unknown`, unless `[package] residency_unreadable_allow` trusts it; the proof runs
+  again after the move into quarantine. `no-flock` probes every file in a directory candidate, and a
   regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
   device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
-  `flock/unknown` and is kept.
+  `flock/unknown` and is kept. With `trim_min_age_seconds` (new in 0.2.0, at least 600) the
+  class takes part in the trim tier, see The trim tier. With `max_bytes` (new in 0.2.0) it
+  also holds its entries under a byte budget, see Class budgets.
 - `tool-command` runs a tool's own cleanup command. `run` may use `{volume}` (the path of the
   `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
   `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
@@ -204,11 +225,88 @@ Class kinds:
   and its stderr matches one, the class records `skipped-busy` instead of `failing`, the pass
   goes on to its next class and ends `partial-deferred`, and the next scheduled pass tries
   again. Any other non-zero exit, a timeout or a command that cannot start is still `failing`.
+  `target` (new in 0.2.0) is `act`, the default and the behaviour above, or `trim`: the class
+  then runs while its volume is at or above `trim_pct`, with `{shortfall_bytes}` measured down
+  to the trim exit, and records `skipped-not-needed` below `trim_pct`. `config check` refuses
+  `target = "trim"` without a `volume` key or without `[pressure] trim_pct`.
 - `command` runs an external cleaner that prints a JSON result:
   `{"reclaimed": N, "bytes_freed": N, "refused": N, "errors": []}`.
 
 A profile overlay may add or retune classes and passes, but may not change a class's `kind` or
 `require`.
+
+### The trim tier
+
+`[pressure] trim_pct` (new in 0.2.0) adds a tier below `warn_pct`, so a host is tidied well
+before it nears its alert line. A volume reading at or above `trim_pct` and below `warn_pct` is
+in the `trim` tier; the pass record names it and its trim exit as `trim_exit_pct`, which is
+`trim_pct` minus `exit_margin_pct`. Without `trim_pct` there is no trim tier. `config check`
+refuses a `trim_pct` at or above `warn_pct`.
+
+A root belongs to the first `[[volume]]` whose reading is on the root's device (`st_dev`).
+When a pass starts with that volume at or above `trim_pct` (any tier from `trim` up), an
+`age-residue` class with `trim_min_age_seconds`:
+
+- takes candidates at least `trim_min_age_seconds` old in that root, instead of
+  `min_age_seconds`;
+- removes its proved candidates oldest first, by the newest mtime in each tree;
+- re-reads the volume after each removal, and keeps every candidate that only the trim floor
+  made eligible once the volume reads below the trim exit (`trim/below-exit`). A candidate
+  older than `min_age_seconds` is removed whatever the volume reads, as before.
+
+The class report carries `trim`: `active`, the age floor it used, and each root's volume and
+state, `active`, `trim/below-trim`, `trim/no-volume` (no volume on the root's device, so no
+trim effect) or `trim/unknown-reading` (no trim effect either). Every candidate still passes
+the class's `require` proofs and the bound delete. A dry run or `apply = false` removes
+nothing, so the volume never falls and the plan lists every candidate the trim floor makes
+eligible. Because the order is by age, a trim class cut short by its deadline starts again
+next pass rather than resuming from a cursor.
+
+### Class budgets
+
+An `age-residue` class with `max_bytes` (new in 0.2.0, a positive integer) keeps its selected
+entries under that many bytes whatever the disk reads:
+
+```toml
+max_bytes = 21474836480       # the class's byte budget
+budget_min_age_seconds = 3600 # at least 600; default trim_min_age_seconds, else min_age_seconds
+budget_scan_seconds = 30      # walk time per pass for the budget
+```
+
+After the age pass (and the trim pass, if any), the class sizes the selected entries still
+present oldest first, by each entry's own mtime, with the same walk as `live_budget_bytes`
+(allocated bytes, one device, no links), for at most `budget_scan_seconds` inside the pass
+deadline. While the bytes counted exceed `max_bytes`, it takes the oldest entry at least
+`budget_min_age_seconds` old that passes the class's `require` proofs and the bound delete;
+an entry held open, locked or younger than the budget floor is kept and still counts. The
+class report carries `budget`: `max_bytes`, `measured_bytes`, `measured_partial`, `state`,
+`evicted` and, for a plan, `would_evict`. `state` is `under_budget` or `over_budget` after a
+complete walk. A walk cut short by its time, or one that meets an entry it cannot read in
+full, sets `measured_partial` and `state = "unknown"`, never `under_budget`. The entries it
+counted are the oldest, so taking the oldest counted entries while the counted bytes alone
+exceed `max_bytes` removes a subset of what a complete walk would, and that is all it takes;
+the next pass walks again. An entry whose age cannot be read, for any reason but that it is
+gone, leaves no true oldest prefix, so that walk counts and evicts nothing. A dry run or `apply = false` lists budget evictions in `plan` as
+`would_remove` and removes nothing.
+
+### Memory and swap
+
+A `[memory]` table (new in 0.2.0) adds a memory dimension. Every pass that measures its
+volumes also reads available memory and used swap, in percent of their totals (a host with
+no swap reads 0), and records them in the pass record as `memory`, with `pressure` and the
+`top_processes` same-user processes (never the pass itself) with the most resident plus
+swapped bytes: pid, name, `rss` and `swap` (swap is read on Linux and is 0 elsewhere). `status
+--json` shows each pass's last reading. When available memory is below `available_min_pct`, or
+used swap above `swap_max_pct`, a pass that is not a dry run fires the `memory-pressure` event
+once, so the passes whose `on` lists it run, for example the `owner-process` leftovers of dead
+owners and the host's own `command` classes. A pass that the `memory-pressure` event started
+records its reading but never fires the event again, and queued events coalesce as usual. A
+reading that fails is `unknown`, is never pressure and fires nothing.
+
+Nothing is signalled for its size. The listed processes are a report so their owners can act;
+ending a process still needs every `owner-process` proof. `config check` refuses a percentage
+outside 0 to 100 or a negative `top_processes`. Without `[memory]` there is no memory dimension
+and the pass record's `memory` is null.
 
 ### Pressure and pre_run
 
@@ -275,6 +373,14 @@ within the event budget on every backend; the next event runs whatever is overdu
 | cron | Linux, macOS | one crontab line per pass |
 | hook | any | no OS unit; each `event` also runs every overdue pass |
 
+Each native unit schedules its first run relative to its own activation, never to boot
+(changed in 0.2.0): a systemd timer fires `OnActiveSec=2min` after the timer starts and then
+`OnUnitActiveSec` after each run, a LaunchAgent runs at load (`RunAtLoad`), and a task runs at
+registration (`RegistrationTrigger`) beside its repeating time trigger. Earlier releases
+rendered `OnBootSec=2min`; a timer started after that offset (a user manager started late
+after a reboot) read `elapsed` with no next run and never fired until its service was started
+by hand.
+
 `schedule install` uses the native backend for the platform. When it is unavailable,
 `--fallback cron,hook` tries each in order and prints `state=fallback-cron` or
 `state=fallback-hook`. Windows skips `cron`. A hook backend reached this way is degraded:
@@ -304,7 +410,7 @@ and follows the `apply` setting of the classes that cover the root: a root cover
 what it held on disk, not its apparent size. Windows counts the file size.
 
 Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-removed`,
-`install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
+`install`, `pressure`, `low-disk`, `memory-pressure` and `manual`. A host adds its own kind by naming it in a
 pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
 `host-hygiene event` runs the passes before it returns, so it can block for up to the largest
@@ -372,7 +478,11 @@ or through `Start-Process` on Windows.
 - An owner record with no session id on POSIX refuses its leftover processes with
   `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
-- `apply = false` plans only. A dry run deletes nothing and fires no pressure pass, held or not.
+- `apply = false` plans only. A dry run deletes nothing and fires no pressure or
+  memory-pressure pass, held or not.
+- The trim tier and class budgets change only which candidates are eligible and in what order;
+  every candidate still passes its class's `require` proofs and the bound delete. The memory
+  dimension signals nothing for size.
 - `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act` or
   `critical` by this pass's reading, or filling, still fires the pressure pass; a pass started
   by pressure skips it.
