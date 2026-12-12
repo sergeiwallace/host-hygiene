@@ -134,6 +134,20 @@ def past(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
+def listing(
+    directory: str | os.PathLike[str], deadline: float | None
+) -> list[os.DirEntry[str]] | None:
+    """The entries of *directory*, read one at a time so a directory too large to list before
+    *deadline* returns None instead of blocking past it. A read error raises OSError."""
+    found = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if past(deadline):
+                return None
+            found.append(entry)
+    return found
+
+
 def bind(
     candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT, deadline: float | None = None
 ) -> Candidate | None:
@@ -152,8 +166,10 @@ def bind(
             if past(deadline):
                 return None
             try:
-                entries = list(os.scandir(stack.pop()))
+                entries = listing(stack.pop(), deadline)
             except OSError:
+                return None
+            if entries is None:
                 return None
             for entry in entries:
                 if past(deadline):
@@ -627,10 +643,12 @@ def tree_files(path: Path, limit: int, deadline: float | None = None) -> list[Pa
             return None
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = listing(current, deadline)
         except FileNotFoundError:
             continue
         except OSError:
+            return None
+        if entries is None:
             return None
         for entry in entries:
             if past(deadline):
@@ -655,10 +673,12 @@ def tree_entries(path: Path, limit: int, deadline: float | None = None) -> list[
             return None
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = listing(current, deadline)
         except FileNotFoundError:
             continue
         except OSError:
+            return None
+        if entries is None:
             return None
         for entry in entries:
             if past(deadline):

@@ -30,6 +30,7 @@ from host_hygiene.proof import (
     Unreadable,
     Visibility,
     flock_state,
+    listing,
     past,
     real_dir,
     refused,
@@ -268,11 +269,12 @@ def _root_paths(klass: ClassConfig, config: Config) -> list[Path]:
     return [config.roots[name].path for name in klass.roots if name in config.roots]
 
 
-def _entries(root: Path) -> list[os.DirEntry[str]]:
+def _entries(root: Path, deadline: float | None = None) -> list[os.DirEntry[str]]:
     try:
-        return [e for e in os.scandir(root) if not e.name.startswith(RESERVED_PREFIX)]
+        found = listing(root, deadline) or []
     except OSError:
         return []
+    return [e for e in found if not e.name.startswith(RESERVED_PREFIX)]
 
 
 def _is_owner_root(entry: os.DirEntry[str]) -> bool:
@@ -334,7 +336,7 @@ def _nested_owner_roots(
         if past(deadline):
             return
         directory, level = stack.pop()
-        for entry in _entries(directory):
+        for entry in _entries(directory, deadline):
             if past(deadline):
                 return
             seen += 1
@@ -367,9 +369,12 @@ def _nested_owner_proof(
             return _nested_refusal("nested-unscanned", str(where))
         directory, depth = stack.pop()
         try:
-            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+            found = listing(directory, ctx.deadline)
         except OSError:
             return _nested_refusal("nested-unscanned", directory)
+        if found is None:
+            return _nested_refusal("nested-unscanned", str(where))
+        entries = [e for e in found if e.name != owner.OWNER_FILE]
         for entry in entries:
             seen += 1
             if seen > klass.nested_scan_max_entries:
@@ -445,9 +450,12 @@ def _leftover_owner_proof(where: Path, bound: ClassConfig, ctx: RunContext) -> P
         if refusal is not None:
             return refusal
         try:
-            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+            found = listing(directory, ctx.deadline)
         except OSError:
             return _nested_refusal("nested-unscanned", directory)
+        if found is None:
+            return _nested_refusal("nested-unscanned", str(where))
+        entries = [e for e in found if e.name != owner.OWNER_FILE]
         for entry in entries:
             seen += 1
             if seen > bound.nested_scan_max_entries:
@@ -579,10 +587,13 @@ def tree_size(path: Path, deadline: float) -> TreeSize:
     while stack:
         directory, child = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            entries = listing(directory, deadline)
         except OSError:
             partial = True
             continue
+        if entries is None:
+            partial = True
+            break
         for entry in entries:
             try:
                 info = entry.stat(follow_symlinks=False)
