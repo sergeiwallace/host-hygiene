@@ -358,13 +358,15 @@ on = ["install"]
     setup.file.write_text(text)
 
 
-def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alone(setup, capsys):
+def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alone(
+    setup, capsys, state_io
+):
     budget = 1.0 * TIME_SCALE
     _budget_split_config(setup, grace=3 * budget, budget=budget)
 
     started = time.monotonic()
     code, value = cli_json(capsys, "event", "install", "--config", str(setup.file))
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - state_io.seconds
 
     assert code == 0
     outcomes = [p["outcome"] for p in value["passes"]]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -14,7 +15,7 @@ import psutil
 import pytest
 
 from host_hygiene import config as hh_config
-from host_hygiene import owner, proof
+from host_hygiene import history, owner, proof, run, state, trigger
 
 CHILD = textwrap.dedent(
     """
@@ -113,6 +114,66 @@ def own_process_tree(monkeypatch):
 def visible_host(request, monkeypatch):
     if request.node.get_closest_marker("real_visibility") is None:
         monkeypatch.setattr(proof, "scan_visibility", lambda: proof.Visibility("visible", "", 1, 0))
+
+
+class StateIoClock:
+    """Seconds spent in state and history file I/O, which no event deadline bounds.
+
+    The event budget starts when the drain holds its worker lock and cuts subprocesses, but
+    the writes that persist the event before it and record the cut after it run to
+    completion. Windows runners have stalled these for up to 3.9 s, so a wall-clock bound on
+    an event subtracts this measured time rather than a guessed allowance.
+    """
+
+    def __init__(self) -> None:
+        self.seconds = 0.0
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def _timing(self):
+        self._depth += 1
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self.seconds += time.monotonic() - started
+
+    def call(self, real):
+        def timed(*args, **kwargs):
+            with self._timing():
+                return real(*args, **kwargs)
+
+        return timed
+
+    def lock(self, real):
+        @contextlib.contextmanager
+        def timed(*args, **kwargs):
+            with contextlib.ExitStack() as stack:
+                with self._timing():
+                    held = stack.enter_context(real(*args, **kwargs))
+                yield held
+
+        return timed
+
+
+@pytest.fixture
+def state_io(monkeypatch):
+    clock = StateIoClock()
+    for module, name in (
+        (state, "read_json"),
+        (state, "write_json"),
+        (state, "replace_file"),
+        (history, "replace_file"),
+        (history, "record_run"),
+        (trigger, "_write_atomic"),
+        (trigger, "_read_item"),
+    ):
+        monkeypatch.setattr(module, name, clock.call(getattr(module, name)))
+    for module in (state, trigger, run):
+        monkeypatch.setattr(module, "single_flight", clock.lock(module.single_flight))
+    return clock
 
 
 class Setup:
