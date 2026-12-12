@@ -163,7 +163,10 @@ Class kinds:
   return at once, and the drain waits out each one's grace inside that limit. An event that
   names no owner still in its grace (`install`, `pressure`, `manual`) gets the budget alone.
   When the deadline passes, events still queued stay queued and the passes not yet run are
-  recorded `deferred`, for the next event or fast pass. A process that dies with no event (a
+  recorded `deferred`, for the next event or fast pass. When a pass in the drain raises an
+  I/O error (since 0.2.3), the event keeps the outcome of every pass that finished, records the
+  pass that raised as `error` with the errno name, defers the passes it had not reached, and
+  returns `status = "partial"` with `reason = "drain-<errno>"`, exiting 1. A process that dies with no event (a
   crash, a kill) is reaped by a later fast pass once `grace_seconds` have passed since the pass
   that first read it DEAD. `config check` refuses an `event_budget_seconds` below the largest
   `term_seconds` of the evented `owner-process` classes plus 30 seconds. With `nested_depth`

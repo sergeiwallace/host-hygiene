@@ -227,12 +227,15 @@ def read_deferred(config: Config) -> list[str]:
     return [name for name in value if isinstance(name, str)]
 
 
-def _defer(config: Config, name: str, kind: str) -> None:
+def _errname(error: OSError) -> str:
+    return errno.errorcode.get(error.errno or 0, "io-error")
+
+
+def _defer(config: Config, name: str, kind: str, reason: str = "event-budget") -> None:
     pending = read_deferred(config)
     if name not in pending:
         state.write_json(deferred_path(config), [*pending, name])
-    entry = PassResult(name, "deferred", kind, False, time.time(), reason="event-budget")
-    record(config, entry)
+    record(config, PassResult(name, "deferred", kind, False, time.time(), reason=reason))
 
 
 def _ran(config: Config, name: str) -> None:
@@ -252,18 +255,35 @@ def _run_due(
             _defer(config, name, kind)
             results.append({"pass": name, "outcome": "deferred", "trigger": kind})
             continue
-        result = run_pass(
-            config, name, trigger=kind, deadline=deadline, event_bound=kind != HOOK_DUE
-        )
+        try:
+            result = run_pass(
+                config, name, trigger=kind, deadline=deadline, event_bound=kind != HOOK_DUE
+            )
+        except OSError as error:
+            reason = _errname(error)
+            record(config, PassResult(name, "error", kind, False, time.time(), reason=reason))
+            results.append({"pass": name, "outcome": "error", "trigger": kind, "reason": reason})
+            for rest, rest_kind in due:
+                if rest not in ran:
+                    ran.add(rest)
+                    _defer(config, rest, rest_kind, reason=f"drain-{reason}")
+                    results.append({"pass": rest, "outcome": "deferred", "trigger": rest_kind})
+            raise
         if result.outcome != "skipped-busy":
             _ran(config, name)
         results.append({"pass": name, "outcome": result.outcome, "trigger": kind})
 
 
-def drain(config: Config, *, budget: float, now: float | None = None) -> tuple[str, list]:
+def drain(
+    config: Config,
+    *,
+    budget: float,
+    now: float | None = None,
+    results: list[dict[str, Any]] | None = None,
+) -> tuple[str, list]:
     root = events_root(config)
     dirs = _dirs(root)
-    results: list[dict[str, Any]] = []
+    results = [] if results is None else results
     with single_flight(root / "worker.lock") as held:
         if not held:
             return "worker-busy", results
@@ -314,15 +334,15 @@ def on_event(
         ready = classes.record_exit(config, kind=kind, pid=pid, path=path, instant=instant)
         result = _persist(kind, origin, events_root(config), instant, ready)
     except OSError as error:
-        reason = errno.errorcode.get(error.errno or 0, "io-error")
-        return TriggerResult("persist-failed", kind, reason=reason)
+        return TriggerResult("persist-failed", kind, reason=_errname(error))
     if not result.acknowledged:
         return result
     try:
         budget = config.package.event_budget_seconds
-        state, result.passes = drain(config, budget=budget, now=now)
+        state, result.passes = drain(config, budget=budget, now=now, results=result.passes)
     except OSError as error:
-        result.reason = f"drain-{errno.errorcode.get(error.errno or 0, 'io-error')}"
+        result.status = "partial"
+        result.reason = f"drain-{_errname(error)}"
         return result
     result.reason = state
     return result

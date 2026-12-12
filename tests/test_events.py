@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -17,7 +18,7 @@ from conftest import (
     run_cli,
 )
 
-from host_hygiene import history, trigger
+from host_hygiene import history, run, trigger
 from host_hygiene.run import record, run_pass
 from host_hygiene.schedule import api
 
@@ -109,6 +110,63 @@ def test_given_a_busy_worker_when_an_event_arrives_then_it_is_queued_for_that_wo
     assert result.reason == "worker-busy"
     assert result.passes == []
     assert len(list((trigger.events_root(config) / "pending").iterdir())) == 1
+
+
+def _three_pass_config(setup) -> None:
+    script = _counting_command(setup, "count")
+    passes = "".join(
+        f"""
+        [[pass]]
+        name = "{name}"
+        classes = ["count"]
+        every_seconds = 300
+        on = ["session-end"]
+        """
+        for name in ("first", "second", "third")
+    )
+    setup.write(
+        f"""
+        [[class]]
+        name = "count"
+        kind = "command"
+        run = ["{_exe()}", "{script}"]
+        """
+        + passes
+    )
+
+
+def test_given_an_os_error_in_one_event_pass_then_the_others_are_kept_and_the_rest_deferred(
+    setup, capsys, monkeypatch
+):
+    _three_pass_config(setup)
+    locked_pass = run._locked_pass
+
+    def raising(config, pass_name, *args):
+        if pass_name == "second":
+            raise PermissionError(errno.EPERM, "killpg")
+        return locked_pass(config, pass_name, *args)
+
+    monkeypatch.setattr(run, "_locked_pass", raising)
+
+    code, value = cli_json(capsys, "event", "session-end", "--config", str(setup.file))
+
+    assert (code, value["status"], value["reason"]) == (1, "partial", "drain-EPERM")
+    assert value["passes"] == [
+        {"pass": "first", "outcome": "completed", "trigger": "session-end"},
+        {"pass": "second", "outcome": "error", "trigger": "session-end", "reason": "EPERM"},
+        {"pass": "third", "outcome": "deferred", "trigger": "session-end"},
+    ]
+    assert _runs(setup, "count") == 1
+    config = setup.load()
+    assert trigger.read_deferred(config) == ["third"]
+    errored = history.recent("pass-second", root=setup.state / "history").records
+    assert [(r["outcome"], r["reason"]) for r in errored] == [("error", "EPERM")]
+
+    monkeypatch.setattr(run, "_locked_pass", locked_pass)
+    ran = trigger.run_deferred(config)
+
+    assert [r["pass"] for r in ran] == ["third"]
+    assert trigger.read_deferred(config) == []
 
 
 def _budget_config(setup) -> None:
