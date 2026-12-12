@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import ntpath
 import os
 import posixpath
@@ -66,6 +67,7 @@ PACKAGE_KEYS = {
 VOLUME_KEYS = {"name", "path"}
 ROOT_KEYS = {"name", "path"}
 PRESSURE_KEYS = {
+    "trim_pct",
     "warn_pct",
     "act_pct",
     "critical_pct",
@@ -94,6 +96,7 @@ CLASS_KEYS = {
         "match",
         "exclude",
         "min_age_seconds",
+        "trim_min_age_seconds",
         "require",
     },
     "tool-command": {
@@ -104,6 +107,7 @@ CLASS_KEYS = {
         "timeout_seconds",
         "volume",
         "busy_output",
+        "target",
     },
     "command": {"name", "kind", "apply", "run", "timeout_seconds"},
 }
@@ -112,12 +116,15 @@ PROFILE_KEYS = {
     "reason",
     "scheduler",
     "apply",
+    "pressure",
     "remove_classes",
     "remove_passes",
     "class",
     "pass",
 }
 PROOF_KEYS = {"kind", "require"}
+TARGETS = ("act", "trim")
+OVERLAY_PRESSURE_KEYS = {"trim_pct"}
 REPLACED_KEYS = {"nested": "; nested is replaced by nested_depth, an integer of 0 or more"}
 
 
@@ -157,6 +164,7 @@ class Pressure:
     critical_pct: float = 95.0
     exit_margin_pct: float = 5.0
     time_to_full_minutes: float = 120.0
+    trim_pct: float | None = None
 
     @property
     def band(self) -> Band:
@@ -165,7 +173,12 @@ class Pressure:
             act_pct=self.act_pct,
             critical_pct=self.critical_pct,
             exit_margin_pct=self.exit_margin_pct,
+            trim_pct=self.trim_pct,
         )
+
+    @property
+    def trim_exit_pct(self) -> float | None:
+        return None if self.trim_pct is None else self.trim_pct - self.exit_margin_pct
 
 
 @dataclass(frozen=True)
@@ -183,11 +196,13 @@ class ClassConfig:
     match: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS
+    trim_min_age_seconds: float | None = None
     require: tuple[str, ...] = ()
     run: tuple[str, ...] = ()
     timeout_seconds: float = 600.0
     volume: str | None = None
     busy_output: tuple[str, ...] = ()
+    target: str = "act"
 
 
 @dataclass(frozen=True)
@@ -234,8 +249,9 @@ class Config:
             "event_budget_seconds": self.package.event_budget_seconds,
             "roots": {name: str(item.path) for name, item in self.roots.items()},
             "volumes": {item.name: str(item.path) for item in self.volumes},
+            "pressure": dataclasses.asdict(self.pressure),
             "classes": {
-                name: {"kind": item.kind, "apply": self.class_apply(item)}
+                name: {"kind": item.kind, "apply": self.class_apply(item), **_tuning(item)}
                 for name, item in self.classes.items()
             },
             "passes": {
@@ -247,6 +263,18 @@ class Config:
                 for name, item in self.passes.items()
             },
         }
+
+
+TUNING_KEYS = ("trim_min_age_seconds", "target")
+
+
+def _tuning(klass: ClassConfig) -> dict[str, Any]:
+    defaults = ClassConfig(klass.name, klass.kind)
+    return {
+        key: getattr(klass, key)
+        for key in TUNING_KEYS
+        if key in CLASS_KEYS[klass.kind] and getattr(klass, key) != getattr(defaults, key)
+    }
 
 
 def default_path() -> Path:
@@ -411,6 +439,12 @@ def _merge_overlay(
             pass_by_name[raw.get("name")] = passes[-1]
         else:
             existing.update(raw)
+    if "pressure" in overlay:
+        tuned = check.keys(
+            overlay["pressure"], OVERLAY_PRESSURE_KEYS, f"[profile.{profile}.pressure]"
+        )
+        base = document.get("pressure", {})
+        merged["pressure"] = {**(base if isinstance(base, dict) else {}), **tuned}
     merged["class"] = classes
     merged["pass"] = passes
     return merged, overlay
@@ -643,6 +677,7 @@ def _class(
             check.add(f"{where}: min_age_seconds must be at least {MIN_AGE_FLOOR_SECONDS}")
             age = DEFAULT_MIN_AGE_SECONDS
         values["min_age_seconds"] = float(age)
+        values["trim_min_age_seconds"] = _age_floor(check, raw, "trim_min_age_seconds", where)
     if kind in COMMAND_KINDS:
         run = raw.get("run")
         if not _strings(run) or not run:
@@ -659,10 +694,27 @@ def _class(
                 check.add(f"{where}: volume {volume!r} names no [[volume]]")
             values["volume"] = volume if isinstance(volume, str) else None
             values["busy_output"] = _busy_output(check, raw.get("busy_output", []), where)
+            target = raw.get("target", "act")
+            if target not in TARGETS:
+                check.add(f"{where}: target must be one of {', '.join(TARGETS)}")
+                target = "act"
+            elif target == "trim" and volume is None:
+                check.add(f'{where}: target = "trim" needs a volume key naming a [[volume]]')
+            values["target"] = target
         values["timeout_seconds"] = _seconds(
             check, raw, "timeout_seconds", 600.0, where, zero=False
         )
     return ClassConfig(**values)
+
+
+def _age_floor(check: _Checker, raw: dict[str, Any], key: str, where: str) -> float | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not _number(value) or value < MIN_AGE_FLOOR_SECONDS:
+        check.add(f"{where}: {key} must be at least {MIN_AGE_FLOOR_SECONDS}")
+        return None
+    return float(value)
 
 
 def _busy_output(check: _Checker, value: object, where: str) -> tuple[str, ...]:
@@ -742,6 +794,10 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         if klass.name in classes:
             check.add(f"[[class]]: duplicate name {klass.name!r}")
         classes[klass.name] = klass
+    if pressure.trim_pct is None:
+        for klass in classes.values():
+            if klass.target == "trim":
+                check.add(f'[[class]] {klass.name!r}: target = "trim" needs [pressure] trim_pct')
     passes: dict[str, PassConfig] = {}
     for raw in check.tables(document.get("pass"), "[[pass]]"):
         item = _pass(check, raw, list(classes))

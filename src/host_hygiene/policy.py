@@ -17,13 +17,21 @@ MAX_PCT = 100
 
 class Tier(Enum):
     BELOW_WARN = "below_warn"
+    TRIM = "trim"
     WARN = "warn"
     ACT = "act"
     CRITICAL = "critical"
     UNKNOWN = "unknown"
 
 
-_RANK = {Tier.BELOW_WARN: 0, Tier.WARN: 1, Tier.ACT: 2, Tier.CRITICAL: 3, Tier.UNKNOWN: 4}
+_RANK = {
+    Tier.BELOW_WARN: 0,
+    Tier.TRIM: 1,
+    Tier.WARN: 2,
+    Tier.ACT: 3,
+    Tier.CRITICAL: 4,
+    Tier.UNKNOWN: 5,
+}
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,7 @@ class Band:
     act_exit: float
     critical_exit: float
     transition_seconds: float = 0.0
+    trim: float | None = None
 
     def __post_init__(self) -> None:
         values = (
@@ -54,6 +63,13 @@ class Band:
             raise ValueError("each exit threshold must sit below its enter threshold")
         if self.transition_seconds < 0:
             raise ValueError("transition_seconds must be non-negative")
+        if self.trim is not None and (
+            isinstance(self.trim, bool)
+            or not isinstance(self.trim, int | float)
+            or not math.isfinite(self.trim)
+            or not 0 <= self.trim < self.warn
+        ):
+            raise ValueError("trim_pct must be a number from 0 up to, not including, warn_pct")
 
     def enter(self, value: float) -> Tier:
         if value >= self.critical:
@@ -62,11 +78,18 @@ class Band:
             return Tier.ACT
         if value >= self.warn:
             return Tier.WARN
+        if self.trim is not None and value >= self.trim:
+            return Tier.TRIM
         return Tier.BELOW_WARN
 
 
 def band_from_pressure(
-    *, warn_pct: float, act_pct: float, critical_pct: float, exit_margin_pct: float
+    *,
+    warn_pct: float,
+    act_pct: float,
+    critical_pct: float,
+    exit_margin_pct: float,
+    trim_pct: float | None = None,
 ) -> Band:
     return Band(
         warn_pct,
@@ -74,7 +97,17 @@ def band_from_pressure(
         critical_pct,
         act_pct - exit_margin_pct,
         critical_pct - exit_margin_pct,
+        trim=trim_pct,
     )
+
+
+def used_pct(reading: Reading | None) -> float | None:
+    """The highest measured dimension of a reading, or None when it could not be read."""
+    if reading is None or reading.status != "ok":
+        return None
+    values = [reading.bytes_pct]
+    values += [v for v in (reading.inodes_pct, reading.quota.pct) if v is not None]
+    return max(values)
 
 
 @dataclass(frozen=True)
@@ -155,7 +188,7 @@ def _values(reading: Reading) -> tuple[dict[Dimension, float], dict[Dimension, s
 def _step(previous: DimensionState | None, value: float, band: Band, now: float) -> DimensionState:
     tier = Tier.BELOW_WARN if previous is None else previous.tier
     since = None if previous is None else previous.below_exit_since
-    if tier in (Tier.UNKNOWN, Tier.BELOW_WARN, Tier.WARN):
+    if tier in (Tier.UNKNOWN, Tier.BELOW_WARN, Tier.TRIM, Tier.WARN):
         return DimensionState(band.enter(value), value)
     if tier is Tier.ACT:
         if value >= band.critical:

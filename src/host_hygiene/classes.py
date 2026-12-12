@@ -18,7 +18,7 @@ from typing import Any
 
 import psutil
 
-from host_hygiene import measure, owner, process, proof, state
+from host_hygiene import measure, owner, policy, process, proof, state
 from host_hygiene.config import ClassConfig, Config
 from host_hygiene.delete import QUARANTINE_DIR, allocated_bytes
 from host_hygiene.proof import (
@@ -168,6 +168,22 @@ class RunContext:
                     self.readings[volume] = measure.read(item.path)
         return self.readings.get(volume)
 
+    def reread(self, volume: str) -> measure.Reading | None:
+        self.readings.pop(volume, None)
+        return self.reading(volume)
+
+    def volume_of(self, path: Path) -> str | None:
+        """The first [[volume]] whose reading is on *path*'s device (``st_dev``)."""
+        try:
+            device = os.stat(path).st_dev
+        except OSError:
+            return None
+        for item in self.config.volumes:
+            reading = self.reading(item.name)
+            if reading is not None and reading.device == device:
+                return item.name
+        return None
+
 
 @dataclass
 class ClassReport:
@@ -184,6 +200,7 @@ class ClassReport:
     plan: list[str] = field(default_factory=list)
     command: dict[str, Any] | None = None
     over_budget: list[dict[str, Any]] | None = None
+    trim: dict[str, Any] | None = None
 
     def record(self, outcome: Outcome) -> None:
         if outcome.action == "planned":
@@ -215,6 +232,7 @@ class ClassReport:
             "details": self.details,
             "command": self.command,
             **({} if self.over_budget is None else {"over_budget": self.over_budget}),
+            **({} if self.trim is None else {"trim": self.trim}),
         }
 
 
@@ -569,12 +587,72 @@ def compile_patterns(patterns: Iterable[str]) -> re.Pattern[str] | None:
     return re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns))
 
 
+TRIM_ACTIVE = "active"
+
+
+@dataclass(frozen=True)
+class TrimRoot:
+    volume: str | None
+    state: str
+
+    @property
+    def active(self) -> bool:
+        return self.state == TRIM_ACTIVE
+
+
 class AgeResidueClass:
     def __init__(self, klass: ClassConfig) -> None:
         self.klass = klass
         self.name = klass.name
         self._match = compile_patterns(klass.match)
         self._keep = compile_patterns(klass.exclude)
+        self._newest: dict[Path, float | None] = {}
+
+    def newest(self, path: Path) -> float | None:
+        if path not in self._newest:
+            self._newest[path] = _newest_mtime(path)
+        return self._newest[path]
+
+    @property
+    def trim_floor(self) -> float | None:
+        floor = self.klass.trim_min_age_seconds
+        return None if floor is None else min(floor, self.klass.min_age_seconds)
+
+    def trim_roots(self, ctx: RunContext) -> dict[str, TrimRoot] | None:
+        """Each root's trim state, or None when the class or the config has no trim tier."""
+        trim_pct = ctx.config.pressure.trim_pct
+        if trim_pct is None or self.trim_floor is None:
+            return None
+        found = {}
+        for name in self.klass.roots:
+            if name not in ctx.config.roots:
+                continue
+            volume = ctx.volume_of(ctx.config.roots[name].path)
+            if volume is None:
+                found[name] = TrimRoot(None, "trim/no-volume")
+                continue
+            value = policy.used_pct(ctx.reading(volume))
+            if value is None:
+                state = "trim/unknown-reading"
+            else:
+                state = TRIM_ACTIVE if value >= trim_pct else "trim/below-trim"
+            found[name] = TrimRoot(volume, state)
+        return found
+
+    def trim_json(self, roots: dict[str, TrimRoot]) -> dict[str, Any]:
+        active = any(item.active for item in roots.values())
+        return {
+            "active": active,
+            "min_age_seconds": self.trim_floor if active else self.klass.min_age_seconds,
+            "roots": {
+                name: {"volume": item.volume, "state": item.state} for name, item in roots.items()
+            },
+        }
+
+    def trim_only(self, path: Path, now: float) -> bool:
+        """Whether *path* is eligible only through the trim floor, not by min_age_seconds."""
+        newest = self.newest(path)
+        return newest is not None and now - newest < self.klass.min_age_seconds
 
     def _selected(self, name: str) -> bool:
         if self._match is None or self._match.match(name) is None:
@@ -594,13 +672,15 @@ class AgeResidueClass:
         *,
         path: Path | None = None,
         snapshot: ResidencySnapshot | None = None,
+        min_age: float | None = None,
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = _newest_mtime(where)
+            newest = self.newest(where)
             if newest is None:
                 return refused("age", "unknown")
-            if ctx.now - newest < self.klass.min_age_seconds:
+            floor = self.klass.min_age_seconds if min_age is None else min_age
+            if ctx.now - newest < floor:
                 return refused("age", "too-young")
         refusal = _residency_and_flock(
             where,
@@ -749,8 +829,11 @@ class OwnerProcessClass:
         return PROVED
 
 
-def shortfall_bytes(reading: measure.Reading, config: Config) -> int:
+def shortfall_bytes(reading: measure.Reading, config: Config, exit_pct: float | None = None) -> int:
+    """Bytes to free to fall to *exit_pct* (default ``act_pct - exit_margin_pct``)."""
     target = config.pressure.act_pct - config.pressure.exit_margin_pct
+    if exit_pct is not None:
+        target = exit_pct
     total = reading.bytes_used + reading.bytes_avail
     return max(0, math.ceil(reading.bytes_used - target / 100.0 * total))
 
@@ -784,10 +867,18 @@ class ToolCommandClass:
                 report.reason = "no-reading" if reading is None else reading.reason
                 return report
             volume_path = reading.path
-            shortfall = shortfall_bytes(reading, ctx.config)
-            if shortfall == 0:
-                report.status = "skipped-not-needed"
-                return report
+            pressure = ctx.config.pressure
+            if self.klass.target == "trim":
+                value = policy.used_pct(reading)
+                if pressure.trim_pct is None or value is None or value < pressure.trim_pct:
+                    report.status = "skipped-not-needed"
+                    return report
+                shortfall = shortfall_bytes(reading, ctx.config, pressure.trim_exit_pct)
+            else:
+                shortfall = shortfall_bytes(reading, ctx.config)
+                if shortfall == 0:
+                    report.status = "skipped-not-needed"
+                    return report
         argv = render_tool_argv(self.klass.run, volume=volume_path, shortfall=shortfall)
         report.command = {"argv": argv}
         if ctx.dry_run or not ctx.config.class_apply(self.klass):

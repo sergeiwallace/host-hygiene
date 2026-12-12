@@ -101,6 +101,7 @@ name = "tmp"
 path = "{tmp}"
 
 [pressure]                  # percent used, per volume
+trim_pct = 70               # optional, below warn_pct: the trim tier, see The trim tier
 warn_pct = 80
 act_pct = 90
 critical_pct = 95
@@ -132,6 +133,9 @@ time_budget_seconds = 300   # when it runs out the rest is deferred and resumed 
 platform = "linux"          # linux | macos | windows
 remove_classes = []
 remove_passes = []
+
+[profile.example-host.pressure]
+trim_pct = 60               # an overlay may set trim_pct, and no other [pressure] key
 ```
 
 Class kinds:
@@ -194,7 +198,8 @@ Class kinds:
   `no-flock` and `visible`. `no-flock` probes every file in a directory candidate, and a
   regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
   device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
-  `flock/unknown` and is kept.
+  `flock/unknown` and is kept. With `trim_min_age_seconds` (new in 0.2.0, at least 600) the
+  class takes part in the trim tier, see The trim tier.
 - `tool-command` runs a tool's own cleanup command. `run` may use `{volume}` (the path of the
   `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
   `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
@@ -204,11 +209,42 @@ Class kinds:
   and its stderr matches one, the class records `skipped-busy` instead of `failing`, the pass
   goes on to its next class and ends `partial-deferred`, and the next scheduled pass tries
   again. Any other non-zero exit, a timeout or a command that cannot start is still `failing`.
+  `target` (new in 0.2.0) is `act`, the default and the behaviour above, or `trim`: the class
+  then runs while its volume is at or above `trim_pct`, with `{shortfall_bytes}` measured down
+  to the trim exit, and records `skipped-not-needed` below `trim_pct`. `config check` refuses
+  `target = "trim"` without a `volume` key or without `[pressure] trim_pct`.
 - `command` runs an external cleaner that prints a JSON result:
   `{"reclaimed": N, "bytes_freed": N, "refused": N, "errors": []}`.
 
 A profile overlay may add or retune classes and passes, but may not change a class's `kind` or
 `require`.
+
+### The trim tier
+
+`[pressure] trim_pct` (new in 0.2.0) adds a tier below `warn_pct`, so a host is tidied well
+before it nears its alert line. A volume reading at or above `trim_pct` and below `warn_pct` is
+in the `trim` tier; the pass record names it and its trim exit as `trim_exit_pct`, which is
+`trim_pct` minus `exit_margin_pct`. Without `trim_pct` there is no trim tier. `config check`
+refuses a `trim_pct` at or above `warn_pct`.
+
+A root belongs to the first `[[volume]]` whose reading is on the root's device (`st_dev`).
+When a pass starts with that volume at or above `trim_pct` (any tier from `trim` up), an
+`age-residue` class with `trim_min_age_seconds`:
+
+- takes candidates at least `trim_min_age_seconds` old in that root, instead of
+  `min_age_seconds`;
+- removes its proved candidates oldest first, by the newest mtime in each tree;
+- re-reads the volume after each removal, and keeps every candidate that only the trim floor
+  made eligible once the volume reads below the trim exit (`trim/below-exit`). A candidate
+  older than `min_age_seconds` is removed whatever the volume reads, as before.
+
+The class report carries `trim`: `active`, the age floor it used, and each root's volume and
+state, `active`, `trim/below-trim`, `trim/no-volume` (no volume on the root's device, so no
+trim effect) or `trim/unknown-reading` (no trim effect either). Every candidate still passes
+the class's `require` proofs and the bound delete. A dry run or `apply = false` removes
+nothing, so the volume never falls and the plan lists every candidate the trim floor makes
+eligible. Because the order is by age, a trim class cut short by its deadline starts again
+next pass rather than resuming from a cursor.
 
 ### Pressure and pre_run
 
