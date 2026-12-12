@@ -1,0 +1,268 @@
+{
+  "effective": {
+    "apply": true,
+    "classes": {
+      "attest-residue": {
+        "apply": true,
+        "budget_min_age_seconds": 21600.0,
+        "kind": "age-residue",
+        "require": [
+          "not-resident",
+          "no-flock",
+          "visible"
+        ]
+      },
+      "attest-scratch": {
+        "apply": true,
+        "kind": "owner-root"
+      },
+      "git-lock-reaper": {
+        "apply": true,
+        "kind": "command"
+      },
+      "orphan-hog-groups": {
+        "apply": true,
+        "kind": "command"
+      },
+      "orphan-wait-loops": {
+        "apply": true,
+        "kind": "command"
+      },
+      "pip-cache": {
+        "apply": true,
+        "kind": "command"
+      },
+      "pre-commit-gc": {
+        "apply": true,
+        "kind": "command"
+      },
+      "precommit-patches": {
+        "apply": true,
+        "kind": "command"
+      },
+      "self-clean": {
+        "apply": true,
+        "kind": "command"
+      },
+      "session-artifacts": {
+        "apply": true,
+        "kind": "command"
+      },
+      "session-leftovers": {
+        "apply": true,
+        "kind": "owner-process"
+      },
+      "session-scratch": {
+        "apply": true,
+        "kind": "owner-root"
+      },
+      "stray-floating-panes": {
+        "apply": true,
+        "kind": "command"
+      },
+      "test-artifacts": {
+        "apply": true,
+        "budget_min_age_seconds": 3600.0,
+        "kind": "age-residue",
+        "max_bytes": 10737418240,
+        "require": [
+          "not-resident",
+          "no-flock",
+          "visible",
+          "not-argv"
+        ],
+        "trim_min_age_seconds": 7200.0
+      },
+      "tmp-guard": {
+        "apply": true,
+        "kind": "command"
+      },
+      "tmp-residue": {
+        "apply": true,
+        "budget_min_age_seconds": 3600.0,
+        "kind": "age-residue",
+        "max_bytes": 21474836480,
+        "require": [
+          "not-resident",
+          "no-flock",
+          "visible"
+        ],
+        "trim_min_age_seconds": 7200.0
+      },
+      "tmp-tool-caches": {
+        "apply": true,
+        "budget_min_age_seconds": 3600.0,
+        "kind": "age-residue",
+        "max_bytes": 10737418240,
+        "require": [
+          "not-resident",
+          "no-flock",
+          "visible"
+        ]
+      },
+      "uv-cache": {
+        "apply": true,
+        "kind": "tool-command"
+      },
+      "uv-cache-trim": {
+        "apply": true,
+        "kind": "tool-command",
+        "target": "trim"
+      },
+      "venv-slots": {
+        "apply": true,
+        "kind": "command"
+      },
+      "worktree-bytecode": {
+        "apply": true,
+        "kind": "command"
+      }
+    },
+    "event_budget_seconds": 60.0,
+    "memory": {
+      "available_min_pct": 15.0,
+      "swap_max_pct": 50.0,
+      "top_processes": 5
+    },
+    "passes": {
+      "cache-trim": {
+        "classes": [
+          "uv-cache-trim"
+        ],
+        "every_seconds": 3600.0,
+        "on": [],
+        "yield_to": []
+      },
+      "daily": {
+        "classes": [
+          "session-leftovers",
+          "session-scratch",
+          "attest-scratch",
+          "attest-residue",
+          "tmp-residue",
+          "test-artifacts",
+          "tmp-tool-caches",
+          "uv-cache",
+          "pre-commit-gc",
+          "pip-cache"
+        ],
+        "every_seconds": 86400.0,
+        "on": [
+          "install"
+        ],
+        "yield_to": []
+      },
+      "fast": {
+        "classes": [
+          "session-leftovers",
+          "orphan-wait-loops",
+          "orphan-hog-groups",
+          "stray-floating-panes",
+          "session-scratch",
+          "attest-scratch",
+          "attest-residue",
+          "tmp-residue",
+          "test-artifacts",
+          "tmp-tool-caches"
+        ],
+        "every_seconds": 300.0,
+        "on": [
+          "session-end",
+          "agent-end",
+          "pytest-end",
+          "cx-end",
+          "worktree-removed",
+          "install",
+          "pressure",
+          "memory-pressure"
+        ],
+        "yield_to": [
+          "daily"
+        ]
+      },
+      "git-locks": {
+        "classes": [
+          "git-lock-reaper"
+        ],
+        "every_seconds": 300.0,
+        "on": [],
+        "yield_to": []
+      },
+      "guard": {
+        "classes": [
+          "tmp-guard"
+        ],
+        "every_seconds": 60.0,
+        "on": [],
+        "yield_to": []
+      },
+      "precommit-patches": {
+        "classes": [
+          "precommit-patches"
+        ],
+        "every_seconds": 600.0,
+        "on": [],
+        "yield_to": []
+      },
+      "retention": {
+        "classes": [
+          "session-artifacts"
+        ],
+        "every_seconds": 600.0,
+        "on": [],
+        "yield_to": []
+      },
+      "self-clean": {
+        "classes": [
+          "self-clean"
+        ],
+        "every_seconds": 600.0,
+        "on": [],
+        "yield_to": []
+      },
+      "venv-slots": {
+        "classes": [
+          "venv-slots"
+        ],
+        "every_seconds": 3600.0,
+        "on": [],
+        "yield_to": []
+      },
+      "worktree-bytecode": {
+        "classes": [
+          "worktree-bytecode"
+        ],
+        "every_seconds": 86400.0,
+        "on": [],
+        "yield_to": []
+      }
+    },
+    "platform": "linux",
+    "pressure": {
+      "act_pct": 90.0,
+      "critical_pct": 95.0,
+      "exit_margin_pct": 5.0,
+      "time_to_full_minutes": 120.0,
+      "trim_pct": 70.0,
+      "warn_pct": 80.0
+    },
+    "profile": "linux-host",
+    "roots": {
+      "attest-scratch": "/home/user/.local/state/example-harness/bd-attest-scratch",
+      "tmp": "/tmp"
+    },
+    "scheduler": "native",
+    "scheduler_reason": "",
+    "source": "/tmp/claude-1000/s/157331623223/scratchpad/pub-right.toml",
+    "state_dir": "/home/user/.local/state/host-hygiene",
+    "unit_timeout_margin_seconds": 60.0,
+    "veto_batch": 8,
+    "veto_timeout_seconds": 60.0,
+    "volumes": {
+      "home": "/home/user",
+      "tmp": "/tmp",
+      "uv-cache": "/home/user/.cache/uv"
+    }
+  },
+  "ok": true
+}
