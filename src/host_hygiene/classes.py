@@ -11,7 +11,7 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -229,6 +229,7 @@ class ClassReport:
     over_budget: list[dict[str, Any]] | None = None
     trim: dict[str, Any] | None = None
     budget: dict[str, Any] | None = None
+    nested_scan: dict[str, Any] | None = None
 
     def record(self, outcome: Outcome) -> None:
         if outcome.action == "planned":
@@ -262,6 +263,7 @@ class ClassReport:
             **({} if self.over_budget is None else {"over_budget": self.over_budget}),
             **({} if self.trim is None else {"trim": self.trim}),
             **({} if self.budget is None else {"budget": self.budget}),
+            **({} if self.nested_scan is None else {"nested_scan": self.nested_scan}),
         }
 
 
@@ -288,17 +290,27 @@ def _is_owner_root(entry: os.DirEntry[str]) -> bool:
         return False
 
 
+def nested_cursor_path(config: Config, name: str) -> Path:
+    return config.package.state_dir / "cursors" / "nested" / f"{name}.json"
+
+
+def _top_owner_roots(klass: ClassConfig, config: Config) -> list[tuple[Path, os.DirEntry[str]]]:
+    return [
+        (root, entry)
+        for root in _root_paths(klass, config)
+        for entry in _entries(root)
+        if _is_owner_root(entry)
+    ]
+
+
 def _owner_root_entries(
     klass: ClassConfig, config: Config, deadline: float | None = None
 ) -> Iterable[tuple[Path, os.DirEntry[str]]]:
-    for root in _root_paths(klass, config):
-        for entry in _entries(root):
-            if not _is_owner_root(entry):
-                continue
-            yield root, entry
-            if klass.nested_depth > 0:
-                for inner in _nested_owner_roots(Path(entry.path), klass, deadline):
-                    yield root, inner
+    for root, entry in _top_owner_roots(klass, config):
+        yield root, entry
+        if klass.nested_depth > 0:
+            for inner in NestedWalk(Path(entry.path), klass, deadline):
+                yield root, inner
 
 
 def _descends(entry: os.DirEntry[str], top: os.stat_result) -> bool | None:
@@ -323,31 +335,80 @@ def _record_presence(directory: str) -> bool | None:
     return True
 
 
-def _nested_owner_roots(
-    top: Path, klass: ClassConfig, deadline: float | None = None
-) -> Iterable[os.DirEntry[str]]:
-    try:
-        info = os.lstat(top)
-    except OSError:
-        return
-    stack = [(top, 0)]
-    seen = 0
-    while stack:
-        if past(deadline):
+class NestedWalk:
+    """The owner roots below *top*, down to ``nested_depth`` levels, in a stable order.
+
+    The walk lists each directory sorted by name and judges its entries as it lists it, so
+    the order is the same on every pass. When *deadline* stops it, ``stopped_at`` is the first
+    directory it had not finished listing: every directory before it in walk order has been
+    listed. A walk given that directory as *resume* lists again only the directories on the way
+    down to it, then goes on from it.
+    """
+
+    def __init__(
+        self,
+        top: Path,
+        klass: ClassConfig,
+        deadline: float | None = None,
+        resume: Path | None = None,
+    ) -> None:
+        self.top = top
+        self.klass = klass
+        self.deadline = deadline
+        self.resume = _resume_parts(top, resume)
+        self.stopped_at: str | None = None
+
+    def __iter__(self) -> Iterator[os.DirEntry[str]]:
+        try:
+            info = os.lstat(self.top)
+        except OSError:
             return
-        directory, level = stack.pop()
-        for entry in _entries(directory, deadline):
-            if past(deadline):
+        stack = [(str(self.top), 0, bool(self.resume))]
+        seen = 0
+        while stack:
+            directory, level, on_path = stack.pop()
+            if past(self.deadline):
+                self.stopped_at = directory
                 return
-            seen += 1
-            if seen > klass.nested_scan_max_entries:
-                return
-            if not _descends(entry, info):
+            try:
+                found = listing(directory, self.deadline)
+            except OSError:
                 continue
-            if _holds_record(entry.path):
-                yield entry
-            if level + 1 < klass.nested_depth:
-                stack.append((Path(entry.path), level + 1))
+            if found is None:
+                self.stopped_at = directory
+                return
+            ahead = on_path and level < len(self.resume)
+            below = []
+            for entry in sorted(found, key=lambda item: item.name):
+                if entry.name.startswith(RESERVED_PREFIX):
+                    continue
+                if ahead and entry.name < self.resume[level]:
+                    continue
+                if past(self.deadline):
+                    self.stopped_at = directory
+                    return
+                above = ahead and entry.name == self.resume[level] and level + 1 < len(self.resume)
+                if not above:
+                    seen += 1
+                    if seen > self.klass.nested_scan_max_entries:
+                        return
+                if not _descends(entry, info):
+                    continue
+                if not above and _holds_record(entry.path):
+                    yield entry
+                if level + 1 < self.klass.nested_depth:
+                    below.append((entry.path, level + 1, above))
+            stack.extend(reversed(below))
+
+
+def _resume_parts(top: Path, resume: Path | None) -> tuple[str, ...]:
+    if resume is None:
+        return ()
+    try:
+        parts = resume.relative_to(top).parts
+    except ValueError:
+        return ()
+    return () if any(part in ("", ".", "..") for part in parts) else parts
 
 
 def _nested_refusal(reason: str, path: str) -> ProofResult:
@@ -617,6 +678,7 @@ class OwnerRootClass:
         self.klass = klass
         self.name = klass.name
         self._scan_deadline: float | None = None
+        self.nested_scan: dict[str, Any] | None = None
 
     def over_budget(self, candidate: Candidate, ctx: RunContext) -> dict[str, Any] | None:
         """The budget reading of a live top-level owner root over ``live_budget_bytes``.
@@ -660,8 +722,57 @@ class OwnerRootClass:
         }
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
-        for root, entry in _owner_root_entries(self.klass, ctx.config, ctx.deadline):
+        tops = _top_owner_roots(self.klass, ctx.config)
+        for root, entry in tops:
             yield Candidate(Path(entry.path), root, self.name)
+        if self.klass.nested_depth > 0:
+            for root, entry in self._nested(ctx, tops):
+                yield Candidate(Path(entry.path), root, self.name)
+
+    def _nested(
+        self, ctx: RunContext, tops: list[tuple[Path, os.DirEntry[str]]]
+    ) -> Iterable[tuple[Path, os.DirEntry[str]]]:
+        """The nested owner roots this pass's share reaches, resuming the last pass's walk.
+
+        The walk goes through the top-level roots in path order from the root the cursor
+        names, for at most ``nested_scan_seconds``. Where it stops, the cursor records the
+        top-level root and the path inside it, and the next pass starts there.
+        """
+        path = nested_cursor_path(ctx.config, self.name)
+        found = state.read_json(path)
+        cursor = {} if found.corrupt or found.value is None else found.value
+        top_at = cursor.get("top") if isinstance(cursor.get("top"), str) else None
+        resume_at = cursor.get("at") if isinstance(cursor.get("at"), str) else None
+        problem = found.problem or ("" if top_at is not None or not cursor else "malformed")
+        order = sorted(tops, key=lambda item: item[1].path)
+        start = (
+            0
+            if top_at is None
+            else next((index for index, item in enumerate(order) if item[1].path >= top_at), 0)
+        )
+        deadline = time.monotonic() + self.klass.nested_scan_seconds
+        if ctx.deadline is not None:
+            deadline = min(deadline, ctx.deadline)
+        following: dict[str, str | None] | None = None
+        for root, entry in order[start:]:
+            at = resume_at if entry.path == top_at else None
+            if past(deadline):
+                following = {"top": entry.path, "at": at}
+                break
+            resume = None if at is None else Path(at)
+            walk = NestedWalk(Path(entry.path), self.klass, deadline, resume)
+            for inner in walk:
+                yield root, inner
+            if walk.stopped_at is not None:
+                following = {"top": entry.path, "at": walk.stopped_at}
+                break
+        if not problem:
+            state.write_json(path, following or {})
+        self.nested_scan = {
+            "status": "complete" if following is None else "partial",
+            "next": following,
+            **({"cursor": problem} if problem else {}),
+        }
 
     def prove(
         self,

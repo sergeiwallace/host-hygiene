@@ -577,6 +577,7 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
             resume = _age_class(engine, ctx, report, apply, after)
         elif isinstance(engine, OwnerRootClass):
             resume = _path_class(engine, ctx, report, apply, after)
+            report.nested_scan = engine.nested_scan
     except OSError as error:
         report.status = "failing"
         report.reason = f"{type(error).__name__}-{error.errno}"

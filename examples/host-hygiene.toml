@@ -90,6 +90,9 @@ grace_seconds = 60
 # is not dead, or while its walk is cut short by the entry bound.
 nested_depth = 64
 nested_scan_max_entries = 200000
+# The walk that finds nested roots stops after this many seconds a pass and the
+# next pass resumes it, so the classes after this one keep their share of the pass.
+nested_scan_seconds = 30
 # A live root over this many bytes is reported as over_budget and sent to
 # [package] over_budget_notify; it is never removed for it.
 live_budget_bytes = 2147483648
