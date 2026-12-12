@@ -4,6 +4,7 @@ is the candidate or lies inside it, and kept as unknown when an environment cann
 from __future__ import annotations
 
 import os
+import sys
 import time
 
 import psutil
@@ -129,3 +130,22 @@ def test_given_not_tmpdir_in_require_when_config_check_then_accepted(setup, caps
 
     assert code == 0
     assert value["ok"] is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombies only")
+def test_given_a_zombie_same_user_process_when_run_then_it_does_not_make_tmpdir_unknown(
+    setup, children, capsys
+):
+    entry = old_entry(setup, "job-a")
+    child = children.start()
+    child.kill()
+    deadline = time.monotonic() + 5
+    while psutil.Process(child.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    write(setup, require='["not-tmpdir"]')
+
+    code, value = run(capsys, setup)
+
+    assert code == 0
+    assert not entry.exists(), outcomes(value)

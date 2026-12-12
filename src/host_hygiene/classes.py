@@ -762,15 +762,24 @@ TMPDIR_NAMES = ("TMPDIR", "TEMP", "TMP")
 
 
 def _markers(proc: psutil.Process, names: Iterable[str]) -> tuple[str, ...] | None:
-    """The normalised temp-dir variables *names* of *proc*: none when it is gone, None when
-    its environment cannot be read."""
+    """The normalised temp-dir variables *names* of *proc*: none when it is gone or a zombie
+    (which holds no environment and no files), None when its environment cannot be read."""
     try:
         environment = proc.environ()
     except psutil.NoSuchProcess:
         return ()
     except (psutil.Error, OSError):
-        return None
+        return () if _zombie(proc) else None
     return tuple(_normal(environment[name]) for name in names if environment.get(name))
+
+
+def _zombie(proc: psutil.Process) -> bool:
+    try:
+        return proc.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return False
 
 
 def _marked(proc: psutil.Process, root: Path) -> bool | None:
