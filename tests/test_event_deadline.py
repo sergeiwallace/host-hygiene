@@ -255,24 +255,27 @@ reason = "this host may not register scheduled tasks"
 """
 
 
-def _hook_config(setup) -> None:
+HOOK_START_BUDGET = 5.0 * TIME_SCALE
+
+
+def _hook_config(setup, budget: float = BUDGET) -> None:
     slow = _sleeper(setup, "slow")
     weekly = _sleeper(setup, "weekly")
-    _sleep_for(setup, "slow", 3 * BUDGET)
-    _sleep_for(setup, "weekly", 3 * BUDGET)
+    _sleep_for(setup, "slow", budget + 2 * MARGIN)
+    _sleep_for(setup, "weekly", budget + 2 * MARGIN)
     setup.write(
         f"""
         [[class]]
         name = "slow"
         kind = "command"
         run = ["{_exe()}", "{slow}"]
-        timeout_seconds = {10 * BUDGET}
+        timeout_seconds = {10 * budget}
 
         [[class]]
         name = "weekly"
         kind = "command"
         run = ["{_exe()}", "{weekly}"]
-        timeout_seconds = {10 * BUDGET}
+        timeout_seconds = {10 * budget}
 
         [[pass]]
         name = "daily"
@@ -287,13 +290,13 @@ def _hook_config(setup) -> None:
         """
         + HOOK_PROFILE
     )
-    _budget(setup, BUDGET)
+    _budget(setup, budget)
 
 
 def test_given_the_hook_backend_when_an_overdue_pass_runs_hook_due_then_its_command_finishes(
     setup,
 ):
-    _hook_config(setup)
+    _hook_config(setup, budget=HOOK_START_BUDGET)
     config = setup.load(profile="example-host")
 
     result = trigger.on_event("session-end", config=config, pid=os.getpid())
