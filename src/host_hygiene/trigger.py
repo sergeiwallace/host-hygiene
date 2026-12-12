@@ -286,6 +286,7 @@ def drain(
     dirs = _dirs(root)
     results = [] if results is None else results
     with single_flight(root / "worker.lock") as held:
+        mark("drain:worker-lock")
         if not held:
             return "worker-busy", results
         longest = _longest_grace(config)
@@ -297,6 +298,7 @@ def drain(
             if time.monotonic() >= deadline:
                 break
             items = _claim(root, dirs)
+            mark(f"drain:claimed n={len(items)}")
             if not items:
                 break
             waited += _wait_for_grace(items, min(longest, ceiling - time.monotonic()))
@@ -304,6 +306,7 @@ def drain(
             kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
             ran: set[str] = set()
             due = _due(config, kinds, ran, time.time() if now is None else now)
+            mark(f"drain:due n={len(due)} left={deadline - time.monotonic():.3f}")
             _run_due(config, due, ran, deadline, results)
     return "drained", results
 
@@ -334,6 +337,7 @@ def on_event(
     instant = time.time() if now is None else now
     try:
         ready = classes.record_exit(config, kind=kind, pid=pid, path=path, instant=instant)
+        mark("event:record_exit")
         result = _persist(kind, origin, events_root(config), instant, ready)
     except OSError as error:
         return TriggerResult("persist-failed", kind, reason=_errname(error))

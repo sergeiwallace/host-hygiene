@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from host_hygiene import __version__, delete, health, measure, owner, state, trigger
+from host_hygiene._trace import mark
 from host_hygiene.config import Config, ConfigError, current_platform, load
 from host_hygiene.run import run_pass
 from host_hygiene.schedule import api as schedule_api
@@ -42,6 +43,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_event(args: argparse.Namespace) -> int:
+    mark("cli:event")
     if args.pid is not None and args.pid <= 0:
         print("host-hygiene: --pid must be a positive integer", file=sys.stderr)
         return EXIT_USAGE
@@ -49,6 +51,7 @@ def _cmd_event(args: argparse.Namespace) -> int:
         print("host-hygiene: --path must be an absolute path", file=sys.stderr)
         return EXIT_USAGE
     config = _config(args)
+    mark("cli:config-loaded")
     result = trigger.on_event(args.kind, config=config, path=args.path, pid=args.pid)
     _print(result.as_json())
     return result.exit_code

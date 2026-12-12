@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [windows-latest]
         python: ["3.11", "3.13"]
-        round: [a, b]
+        round: [a, b, c]
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
@@ -52,24 +52,15 @@ jobs:
               d = time.monotonic()
               print(f"timeout-at={a-t:.3f} children={b-a:.3f} n={len(tree)} names={[m.name() for m in tree] if False else len(tree)} kill={c-b:.3f} reap={d-c:.3f}")
           PY
-      - name: Pytest full suite with trace
+      - name: Pytest full suite with trace, three rounds
         shell: bash
         continue-on-error: true
-        env:
-          HH_TRACE: ${{ runner.temp }}/trace-full.txt
-        run: uv run pytest -n auto -q -p no:cacheprovider 2>&1 | tail -30
-      - name: Deadline file with trace, three rounds
-        shell: bash
-        continue-on-error: true
-        env:
-          HH_TRACE: ${{ runner.temp }}/trace-file.txt
         run: |
-          for i in 1 2 3; do uv run pytest -n auto -q tests/test_event_deadline.py 2>&1 | tail -8; done
+          for i in 1 2 3; do
+            HH_TRACE="$RUNNER_TEMP/trace-$i.txt" uv run pytest -n auto -p no:cacheprovider -rf 2>&1 | grep -E 'workers|FAILED|passed|failed|^E  ' || true
+          done
       - name: Trace
         if: always()
         shell: bash
         run: |
-          echo "=== full suite, deadline tests ==="
-          grep 'test_event_deadline' "$RUNNER_TEMP/trace-full.txt" || true
-          echo "=== file rounds ==="
-          cat "$RUNNER_TEMP/trace-file.txt" || true
+          for i in 1 2 3; do echo "=== round $i"; grep 'test_event_deadline\|test_events\|test_exit_event' "$RUNNER_TEMP/trace-$i.txt" | sed "s/^/r$i /" || true; done

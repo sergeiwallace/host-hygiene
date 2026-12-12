@@ -534,10 +534,12 @@ def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str,
 
 
 def record(config: Config, result: PassResult) -> PassResult:
+    mark("record:start")
     result.ended = time.time()
     error = history.record_run(
         mechanism(result.pass_name), result.as_json(), root=history_root(config)
     )
+    mark("record:end")
     if error is not None:
         print(f"host-hygiene: history not written ({error})", file=sys.stderr)
     return result
@@ -773,6 +775,7 @@ def run_pass(
     deadline = budget if deadline is None else min(deadline, budget)
     lock = config.package.state_dir / "locks" / f"{pass_name}.lock"
     with single_flight(lock) as held:
+        mark("run_pass:locked")
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
