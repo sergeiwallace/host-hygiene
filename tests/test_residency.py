@@ -13,7 +13,7 @@ import psutil
 import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, dead_owner_root, run_cli
 
-from host_hygiene import proof
+from host_hygiene import config, proof
 from host_hygiene.run import run_pass
 
 CHILD_PID = 4_000_000
@@ -724,3 +724,16 @@ def test_given_a_systemd_user_unit_entry_when_checked_on_linux_then_config_check
     code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
     assert code == 0
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_given_a_systemd_user_unit_entry_on_another_os_when_checked_then_config_check_refuses_it(
+    setup, capsys, monkeypatch, platform
+):
+    monkeypatch.setattr(config, "current_platform", lambda: platform)
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {_unit_entry('x.service')}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "the systemd_user_unit form is Linux only" in err

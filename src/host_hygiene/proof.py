@@ -494,11 +494,15 @@ def _read_proc_text(pid: int, name: str) -> str | None:
         return None
 
 
-CGROUP_READER: Callable[[int], str | None] = lambda pid: _read_proc_text(pid, "cgroup")  # noqa: E731
+def _read_cgroup(pid: int) -> str | None:
+    return _read_proc_text(pid, "cgroup")
+
+
+CGROUP_READER: Callable[[int], str | None] = _read_cgroup
 
 
 def _unit_matches(process: psutil.Process, entry: AllowEntry) -> bool:
-    """A process in a declared user unit's cgroup under this user's own manager (D-19)."""
+    """A process in a declared user unit's cgroup under this user's own manager."""
     if sys.platform == "win32" or not hasattr(os, "getuid"):
         return False
     text = CGROUP_READER(process.pid)

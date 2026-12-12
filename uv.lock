@@ -22,7 +22,7 @@ wheels = [
 
 [[package]]
 name = "host-hygiene"
-version = "0.2.8"
+version = "0.2.6"
 source = { editable = "." }
 dependencies = [
     { name = "platformdirs" },
