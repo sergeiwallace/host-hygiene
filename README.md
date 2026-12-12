@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.0"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.1"
 ```
 
 ## Releasing
@@ -188,7 +188,8 @@ Class kinds:
   With `live_budget_bytes` (new in 0.1.10) the class also measures each top-level root whose
   owner is alive and reports the ones above the budget in the class's `over_budget` list:
   the path, the owner record (pid, start token, label, producer), the bytes measured, the
-  budget, and the five largest top-level children with their bytes. The walk counts
+  budget, and the five largest top-level children with their bytes (the root's own owner
+  record counts toward the bytes but is never listed, since 0.2.1). The walk counts
   allocated bytes, stays on the root's device and follows no link. All the class's live
   roots share one `live_budget_scan_seconds` walk per pass, inside the pass deadline; a walk
   cut short sets `measured_partial` and reports the root only when the bytes counted so far

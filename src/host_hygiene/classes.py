@@ -528,7 +528,8 @@ class OwnerRootClass:
         size = tree_size(candidate.path, deadline)
         if size.bytes <= budget:
             return None
-        largest = sorted(size.children.items(), key=lambda item: (-item[1], item[0]))
+        listed = (item for item in size.children.items() if item[0] != owner.OWNER_FILE)
+        largest = sorted(listed, key=lambda item: (-item[1], item[0]))
         return {
             "class": self.name,
             "path": str(candidate.path),
