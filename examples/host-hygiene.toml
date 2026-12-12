@@ -50,11 +50,24 @@ name = "home"
 path = "{home}"
 
 [pressure]
+# The trim tier: from 70 percent used, age-residue classes with trim_min_age_seconds take
+# their oldest entries sooner, and target = "trim" tool-commands run, until the volume
+# reads below trim_pct - exit_margin_pct.
+trim_pct = 70
 warn_pct = 80
 act_pct = 90
 critical_pct = 95
 exit_margin_pct = 5
 time_to_full_minutes = 120
+
+# Below 15 percent available memory, or above 50 percent swap used, a pass fires the
+# memory-pressure event, so the passes that list it (fast, below) end the proved leftovers of
+# dead owners sooner. The pass record lists the top_processes largest same-user processes;
+# nothing is signalled for its size.
+[memory]
+available_min_pct = 15
+swap_max_pct = 50
+top_processes = 5
 
 [[root]]
 name = "tmp"
@@ -93,7 +106,15 @@ roots = ["tmp"]
 match = ["pytest-of-*", "tmp*"]
 exclude = ["systemd-private-*"]
 min_age_seconds = 21600
-require = ["not-resident", "no-flock", "visible"]
+# At or above trim_pct the class takes entries 2 hours old instead of 6, oldest first.
+trim_min_age_seconds = 7200
+# Whatever the disk reads, the class keeps its entries under 20 GiB, taking the oldest that
+# are at least an hour old and pass every proof below.
+max_bytes = 21474836480
+budget_min_age_seconds = 3600
+budget_scan_seconds = 30
+# not-tmpdir keeps an entry that is, or holds, a running process's TMPDIR, TEMP or TMP.
+require = ["not-resident", "no-flock", "visible", "not-tmpdir"]
 
 [[class]]
 name = "uv-cache"
@@ -103,11 +124,35 @@ timeout_seconds = 600
 # uv's report that another uv process held the cache lock past UV_LOCK_TIMEOUT.
 busy_output = ['Timeout \(\d+s\) when waiting for lock']
 
+# The same prune, hourly, but only while the home volume is at or above trim_pct.
+[[class]]
+name = "uv-cache-trim"
+kind = "tool-command"
+target = "trim"
+volume = "home"
+run = ["uv", "cache", "prune"]
+timeout_seconds = 600
+busy_output = ['Timeout \(\d+s\) when waiting for lock']
+
 [[pass]]
 name = "fast"
 classes = ["session-leftovers", "session-scratch", "tmp-residue"]
 every_seconds = 300
-on = ["session-end", "agent-end", "pytest-end", "worktree-removed", "install", "pressure"]
+on = [
+  "session-end",
+  "agent-end",
+  "pytest-end",
+  "worktree-removed",
+  "install",
+  "pressure",
+  "memory-pressure",
+]
+
+[[pass]]
+name = "cache-trim"
+classes = ["uv-cache-trim"]
+every_seconds = 3600
+on = []
 
 [[pass]]
 name = "daily"

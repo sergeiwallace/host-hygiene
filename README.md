@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.1.12"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.0"
 ```
 
 ## Releasing
@@ -51,7 +51,9 @@ host-hygiene run --pass fast --dry-run --config examples/host-hygiene.toml
 A dry run prints the plan (`would_remove`, and the reason each kept path was kept) and deletes
 nothing: it fires no `pressure` event, and its `pressure` field shows whether a real run would
 have fired one. The template ships with `apply = false`, so even a real run only plans until
-you turn `apply` on.
+you turn `apply` on. It also ships the 0.2.0 proactive settings enabled: the trim tier from 70
+percent (`trim_pct`), a 20 GiB budget and a 2 hour trim floor on `tmp-residue`, an hourly
+`uv-cache-trim` pass, and a `[memory]` table whose `memory-pressure` event runs the fast pass.
 
 Without `--config`, the config is read from `HOST_HYGIENE_CONFIG`, else from the platform's
 user config directory (`host-hygiene.toml` under `platformdirs.user_config_dir`).
