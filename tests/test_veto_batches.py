@@ -12,7 +12,7 @@ import time
 import pytest
 from conftest import TIME_SCALE, cli_json, run_cli, toml_path
 
-from host_hygiene import delete, measure
+from host_hygiene import classes, delete, measure
 
 HOUR = 3600
 TOTAL = 1_000_000
@@ -393,3 +393,117 @@ def test_given_neither_veto_key_when_201_entries_are_applied_then_batches_of_200
     assert [len(call["paths"]) for call in veto.calls()] == [200, 1]
     assert timeouts == [60.0, 60.0]
     assert left(setup) == []
+
+
+def seam_shrinking_volume(monkeypatch, setup, *, base: float, per_entry: float) -> None:
+    """Volume percent = base + per_entry for each job-* entry still in the root."""
+
+    def read(path, **_):
+        count = sum(1 for name in os.listdir(setup.root) if name.startswith("job-"))
+        used = int(TOTAL * (base + per_entry * count) / 100)
+        return measure.Reading(
+            str(path),
+            os.stat(setup.root).st_dev,
+            "ok",
+            "",
+            TOTAL,
+            used,
+            TOTAL - used,
+            100.0 * used / TOTAL,
+            None,
+            measure.QuotaReading("unsupported", "user", 0),
+        )
+
+    monkeypatch.setattr(measure, "read", read)
+
+
+def sized(setup, names) -> int:
+    return sum(classes.tree_size(setup.root / name, float("inf")).bytes for name in names)
+
+
+def budget_of(setup, max_bytes: int) -> None:
+    text = setup.file.read_text(encoding="utf-8")
+    setup.file.write_text(text.replace("max_bytes = 1\n", f"max_bytes = {max_bytes}\n"), "utf-8")
+
+
+def test_given_the_volume_crosses_the_trim_exit_after_a_batch_then_no_later_batch_is_judged(
+    setup, capsys, monkeypatch
+):
+    # 6 entries read 74 percent, at trim (70); two removals read 64, under the exit (65).
+    seam_shrinking_volume(monkeypatch, setup, base=44, per_entry=5)
+    names = entries(setup, 6, 3)
+    veto = Veto(setup)
+    write(setup, veto, site="trim", package="veto_batch = 2")
+
+    code, value = run(capsys, setup)
+
+    assert code == 0, value
+    assert [call["paths"] for call in veto.calls()] == [names[:2]]
+    assert left(setup) == names[2:]
+    report = report_of(value)
+    assert report["trim"]["active"] is True
+    assert report["reclaimed"] == 2
+    assert kept(report) == {name: "trim/below-exit" for name in names[2:]}
+
+
+@pytest.mark.parametrize(
+    ("steps", "package"),
+    [([{"exit": 3}, {}], ""), ([{"sleep": 30}, {}], "veto_timeout_seconds = 0.5")],
+    ids=["exit-3", "timeout"],
+)
+def test_given_an_unjudged_budget_batch_when_applied_then_its_bytes_stay_counted_over_budget(
+    setup, capsys, monkeypatch, steps, package
+):
+    seam_volume(monkeypatch, setup, 50)
+    names = entries(setup, 4, 3)
+    each = sized(setup, names[:1])
+    measured = sized(setup, names)
+    veto = Veto(setup)
+    veto.plan(steps)
+    write(setup, veto, site="budget", package=f"veto_batch = 1\n{package}")
+    budget_of(setup, 2 * each)
+
+    code, value = run(capsys, setup)
+
+    assert code == 0, value
+    assert [call["paths"] for call in veto.calls()] == [names[:1], names[1:2]]
+    assert left(setup) == [names[0], *names[2:]]
+    report = report_of(value)
+    assert kept(report)[names[0]] == "veto/unjudged"
+    assert report["budget"] == {
+        "max_bytes": 2 * each,
+        "measured_bytes": measured,
+        "measured_partial": False,
+        "state": "over_budget",
+        "evicted": 1,
+        "would_evict": 0,
+    }
+
+
+def test_given_the_deadline_passes_during_a_budget_veto_call_then_deferred_bytes_stay_counted(
+    setup, capsys, monkeypatch
+):
+    seam_volume(monkeypatch, setup, 50)
+    names = entries(setup, 6, 3)
+    measured = sized(setup, names)
+    veto = Veto(setup)
+    budget = 2 * TIME_SCALE
+    veto.plan([{}, {"sleep": budget + 1 * TIME_SCALE}, {}])
+    write(setup, veto, site="budget", package="veto_batch = 2", budget=budget)
+
+    code, value = run(capsys, setup)
+
+    assert code == 0, value
+    assert len(veto.calls()) == 2
+    report = report_of(value)
+    assert report["status"] == "deferred"
+    assert report["deferred"] == 4
+    assert report["reclaimed"] == 2
+    assert report["budget"] == {
+        "max_bytes": 1,
+        "measured_bytes": measured,
+        "measured_partial": False,
+        "state": "over_budget",
+        "evicted": 2,
+        "would_evict": 0,
+    }

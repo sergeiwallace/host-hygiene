@@ -269,33 +269,54 @@ def _path_of(candidate: Candidate) -> str:
 class _Judged:
     """Yield each item with its veto refusal, judging at most ``veto_batch`` paths per call.
 
-    A batch is judged only once every item of the batch before it has been yielded, so the
-    caller reclaims a batch before the next veto call starts. Once the pass deadline passes no
-    further batch is judged, and ``stopped_at`` is the position of the first item not yielded.
+    A batch is formed, and judged, only once every item before it has been yielded, so the
+    caller reclaims a batch before the next veto call starts. ``settled`` is asked about each
+    item as its batch forms: an item it already keeps is yielded with that refusal and never
+    sent to the veto. Once the pass deadline passes no further batch is judged, and
+    ``stopped_at`` is the position of the first item not yielded.
     """
 
-    def __init__(self, ctx: RunContext, items: list[Any], path_of: Callable[[Any], str]) -> None:
+    def __init__(
+        self,
+        ctx: RunContext,
+        items: list[Any],
+        path_of: Callable[[Any], str],
+        settled: Callable[[Any], ProofResult | None] = lambda _item: None,
+    ) -> None:
         self.ctx = ctx
         self.items = items
         self.path_of = path_of
+        self.settled = settled
         self.stopped_at: int | None = None
 
     def __iter__(self) -> Iterator[tuple[Any, ProofResult | None]]:
         package = self.ctx.config.package
-        size = package.veto_batch
-        verdict = delete.VetoVerdict()
-        for position, item in enumerate(self.items):
-            if position % size == 0 and not self.ctx.expired():
-                verdict = delete.veto(
-                    [self.path_of(other) for other in self.items[position : position + size]],
-                    package.delete_veto,
-                    timeout=package.veto_timeout_seconds,
-                    deadline=self.ctx.command_deadline(),
-                )
+        position = 0
+        while position < len(self.items):
             if self.ctx.expired():
                 self.stopped_at = position
                 return
-            yield item, verdict.refusal(self.path_of(item))
+            end, judged, refusals = position, [], {}
+            while end < len(self.items) and len(judged) < package.veto_batch:
+                refusal = self.settled(self.items[end])
+                if refusal is None:
+                    judged.append(self.path_of(self.items[end]))
+                else:
+                    refusals[end] = refusal
+                end += 1
+            verdict = delete.veto(
+                judged,
+                package.delete_veto,
+                timeout=package.veto_timeout_seconds,
+                deadline=self.ctx.command_deadline(),
+            )
+            for index in range(position, end):
+                if self.ctx.expired():
+                    self.stopped_at = index
+                    return
+                item = self.items[index]
+                yield item, refusals.get(index) or verdict.refusal(self.path_of(item))
+            position = end
 
 
 def _bound_proof(
@@ -382,19 +403,23 @@ def _age_class(
     proved.sort(key=lambda c: (engine.newest(c.path) or 0.0, str(c.path)))
     stop = _TrimStop(ctx)
     gone: set[str] = set()
-    judged = _Judged(ctx, proved, _path_of)
-    for candidate, refusal in judged:
-        path = str(candidate.path)
-        if refusal is not None:
-            kept[path] = refusal
-            continue
+
+    def trim_stopped(candidate: Candidate) -> ProofResult | None:
         volume = active.get(candidate.root)
         if (
             volume is not None
             and engine.trim_only(candidate.path, ctx.now)
             and stop.below_exit(volume)
         ):
-            kept[path] = refused("trim", "below-exit")
+            return refused("trim", "below-exit")
+        return None
+
+    judged = _Judged(ctx, proved, _path_of, trim_stopped)
+    for candidate, refusal in judged:
+        path = str(candidate.path)
+        refusal = refusal or trim_stopped(candidate)
+        if refusal is not None:
+            kept[path] = refusal
             continue
         outcome = _reclaim_one(engine, ctx, candidate, apply)
         report.record(outcome)
