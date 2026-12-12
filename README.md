@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.1"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.2"
 ```
 
 ## Releasing
@@ -407,7 +407,7 @@ residency and flock proofs run again. The purge is reported as the `quarantine-p
 and follows the `apply` setting of the classes that cover the root: a root covered only by
 `apply = false` classes gets a plan and no delete.
 
-The purge also proves every owner record inside a leftover dead past grace (new in 0.2.1), at
+The purge also proves every owner record inside a leftover dead past grace (new in 0.2.2), at
 the age check and again at the re-proof inside the delete. It walks the whole leftover, the
 holder's own top included, with no depth limit, following no symlink, staying on its device and
 skipping reparse points. The grace is the largest `grace_seconds` of the `owner-root` classes
