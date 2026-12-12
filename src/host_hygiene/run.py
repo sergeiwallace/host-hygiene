@@ -40,6 +40,7 @@ from host_hygiene.proof import (
 from host_hygiene.state import single_flight
 
 HELD_EXIT = 75
+LOCK_WAIT_SECONDS = 1.0
 PRE_RUN_TIMEOUT_SECONDS = 300.0
 PRESSURE_STATE_FILE = "pressure-state.json"
 HISTORY_WINDOW_SECONDS = 3600
@@ -809,6 +810,29 @@ def _locked_pass(
     return record(config, result)
 
 
+def _lock(config: Config, pass_name: str) -> Path:
+    return config.package.state_dir / "locks" / f"{pass_name}.lock"
+
+
+def _running(config: Config, pass_name: str) -> str | None:
+    """The first pass in ``yield_to`` that holds its lock now. The probe takes and drops each
+    lock at once, and a pass waits LOCK_WAIT_SECONDS for its own lock, so a probe never
+    makes the pass it reads skip."""
+    for other in config.passes[pass_name].yield_to:
+        with single_flight(_lock(config, other)) as free:
+            if not free:
+                return other
+    return None
+
+
+def _yielded(config: Config, pass_name: str, result: PassResult, other: str) -> PassResult:
+    result.outcome, result.reason = "partial-deferred", f"yield-to-{other}"
+    result.classes = [
+        {"class": name, "status": "skipped-busy"} for name in config.passes[pass_name].classes
+    ]
+    return record(config, result)
+
+
 def run_pass(
     config: Config,
     pass_name: str,
@@ -825,11 +849,13 @@ def run_pass(
     started = time.time()
     budget = time.monotonic() + config.passes[pass_name].time_budget_seconds
     deadline = budget if deadline is None else min(deadline, budget)
-    lock = config.package.state_dir / "locks" / f"{pass_name}.lock"
-    with single_flight(lock) as held:
+    with single_flight(_lock(config, pass_name), wait_seconds=LOCK_WAIT_SECONDS) as held:
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
+        other = _running(config, pass_name)
+        if other is not None:
+            return _yielded(config, pass_name, result, other)
         _locked_pass(config, pass_name, result, visibility, deadline, event_bound, budget)
     if follow_pressure and not dry_run:
         from host_hygiene import trigger as events

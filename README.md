@@ -138,6 +138,7 @@ classes = ["session-scratch"]
 every_seconds = 300
 on = ["session-end", "pressure"]
 time_budget_seconds = 300   # when it runs out the rest is deferred and resumed next run
+yield_to = []               # passes of this config this one skips for while they run
 
 [profile.example-host]      # an overlay selected with --profile
 platform = "linux"          # linux | macos | windows
@@ -365,6 +366,17 @@ pass proves it again. A re-proof inside a delete that the deadline stops
 reads `flock/unknown`, so the candidate is moved back and kept. Before 0.2.5 a walk ran to
 its entry bound however long that took; on a Linux host under heavy I/O one nested owner-root
 scan took 106 s and one manifest walk 239 s, and the pass overran its 240 s budget by 108 s.
+
+### Passes that yield
+
+`yield_to` (new in 0.2.5) lists other passes of the same config. A pass that starts while one
+of them holds its lock runs no class: its record is `partial-deferred` with reason
+`yield-to-<pass>`, and every class in it reads `skipped-busy`, as a tool-command class whose
+tool is busy does. Its cursor is unchanged and its next scheduled run tries again. The check
+only takes and drops the other pass's lock, and every pass waits up to a second for its own
+lock, so the check never makes the other pass skip. A fast pass that names a daily pass over
+the same roots so stops walking them twice at once on a host whose disk is already the
+bottleneck. `config check` refuses a name that is not a pass of the config, or the pass itself.
 
 ### Event deadlines
 

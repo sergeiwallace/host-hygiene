@@ -94,7 +94,7 @@ PRESSURE_KEYS = {
     "exit_margin_pct",
     "time_to_full_minutes",
 }
-PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds"}
+PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds", "yield_to"}
 CLASS_KEYS = {
     "owner-root": {
         "name",
@@ -249,6 +249,7 @@ class PassConfig:
     every_seconds: float
     on: tuple[str, ...]
     time_budget_seconds: float = 300.0
+    yield_to: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -860,7 +861,11 @@ def _pass(check: _Checker, raw: dict[str, Any], classes: list[str]) -> PassConfi
         check.add(f"{where}: on must list event kind names")
         events = []
     budget = _seconds(check, raw, "time_budget_seconds", 300.0, where, zero=False)
-    return PassConfig(name, tuple(expanded), every, tuple(events), budget)
+    yields = raw.get("yield_to", [])
+    if not _strings(yields):
+        check.add(f"{where}: yield_to must list pass names")
+        yields = []
+    return PassConfig(name, tuple(expanded), every, tuple(events), budget, tuple(yields))
 
 
 def parse(document: dict[str, Any], *, source: Path | None, profile: str | None) -> Config:
@@ -912,6 +917,10 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         if item.name in passes:
             check.add(f"[[pass]]: duplicate name {item.name!r}")
         passes[item.name] = item
+    for item in passes.values():
+        for other in item.yield_to:
+            if other == item.name or other not in passes:
+                check.add(f"[[pass]] {item.name!r}: yield_to names unknown pass {other!r}")
     evented = {name for item in passes.values() if item.on for name in item.classes}
     terms = [
         classes[name].term_seconds
