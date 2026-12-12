@@ -131,6 +131,7 @@ class RunContext:
     deadline: float | None = None
     _snapshot: ResidencySnapshot | None = None
     _tmpdirs: TmpdirSnapshot | None = None
+    _argvs: ArgvSnapshot | None = None
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
     event_bound: bool = False
@@ -157,6 +158,7 @@ class RunContext:
     def processes_changed(self) -> None:
         self._snapshot = None
         self._tmpdirs = None
+        self._argvs = None
 
     def tmpdirs(self) -> TmpdirSnapshot:
         if self._tmpdirs is None:
@@ -165,6 +167,11 @@ class RunContext:
 
     def fresh_tmpdirs(self) -> TmpdirSnapshot:
         return TmpdirSnapshot.take(self.config.package.residency_unreadable_allow)
+
+    def argvs(self) -> ArgvSnapshot:
+        if self._argvs is None:
+            self._argvs = ArgvSnapshot.take()
+        return self._argvs
 
     def keep_exe(self) -> frozenset[str]:
         if self._keep_exe is None:
@@ -792,6 +799,9 @@ class AgeResidueClass:
         if refusal is None and "not-tmpdir" in self.klass.require:
             markers = ctx.tmpdirs() if path is None else ctx.fresh_tmpdirs()
             refusal = markers.check(candidate.path)
+        if refusal is None and "not-argv" in self.klass.require:
+            named = ctx.argvs() if path is None else ArgvSnapshot.take()
+            refusal = named.check(candidate.path)
         return refusal or PROVED
 
 
@@ -888,6 +898,103 @@ class TmpdirSnapshot:
             return refused("tmpdir", "in-use")
         if self.unreadable:
             return refused("tmpdir", "unknown")
+        return None
+
+
+def _argv_values(argv: list[str]) -> tuple[list[str], bool]:
+    """The path-like values of *argv*: every element, and the value of each ``--opt=value``
+    element. The flag is whether a relative value after argv[0] needs the working directory."""
+    values: list[str] = []
+    relative = False
+    for position, item in enumerate(argv):
+        if item.startswith("--") and "=" in item:
+            item = item.split("=", 1)[1]
+        elif item.startswith("-"):
+            continue
+        if not item:
+            continue
+        values.append(item)
+        relative = relative or (position > 0 and not os.path.isabs(item))
+    return values, relative
+
+
+def _argv_normal(value: str, cwd: str | None) -> str | None:
+    if not os.path.isabs(value):
+        if cwd is None:
+            return None
+        value = os.path.join(cwd, value)
+    try:
+        return _normal(value)
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.normpath(value))
+
+
+def _command_line(proc: psutil.Process) -> list[str]:
+    """The not-argv read: it only ever keeps a candidate, never selects a process to signal."""
+    return proc.cmdline()
+
+
+def _gone(proc: psutil.Process, error: Exception) -> bool:
+    return isinstance(error, psutil.NoSuchProcess) or _zombie(proc)
+
+
+@dataclass(frozen=True)
+class ArgvSnapshot:
+    """Every same-user process's command-line paths, this one's included, and the processes
+    whose owner, command line or needed working directory could not be read.
+
+    No allow list applies: residency_unreadable_allow certifies only that a process holds no
+    file, not that its command line names no path. A zombie counts as gone.
+    """
+
+    named: tuple[tuple[int, str], ...]
+    unknown: tuple[tuple[int, str], ...]
+
+    @classmethod
+    def take(cls) -> ArgvSnapshot:
+        table = {proc.pid: proc for proc in proof.PROCESS_SOURCE()}
+        own = os.getpid()
+        if own not in table:
+            table[own] = psutil.Process(own)
+        named: list[tuple[int, str]] = []
+        unknown: list[tuple[int, str]] = []
+        for proc in table.values():
+            same = _same_user(proc)
+            if same is False:
+                continue
+            if same is None:
+                if not _zombie(proc):
+                    unknown.append((proc.pid, "owner"))
+                continue
+            try:
+                argv = _command_line(proc)
+            except (psutil.Error, OSError) as error:
+                if not _gone(proc, error):
+                    unknown.append((proc.pid, "cmdline"))
+                continue
+            values, relative = _argv_values(argv)
+            cwd = None
+            if relative:
+                try:
+                    cwd = proc.cwd()
+                except (psutil.Error, OSError) as error:
+                    if not _gone(proc, error):
+                        unknown.append((proc.pid, "cwd"))
+            for value in values:
+                found = _argv_normal(value, cwd)
+                if found is not None:
+                    named.append((proc.pid, found))
+        return cls(tuple(named), tuple(sorted(unknown)))
+
+    def check(self, path: Path) -> ProofResult | None:
+        root = _normal(str(path))
+        for pid, value in self.named:
+            if proof._inside(value, root):
+                return dataclasses.replace(refused("argv", "named"), detail=f"pid={pid}")
+        if self.unknown:
+            pid, what = self.unknown[0]
+            detail = f"pid={pid} field={what}"
+            return dataclasses.replace(refused("argv", "unknown"), detail=detail)
         return None
 
 

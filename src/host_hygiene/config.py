@@ -24,7 +24,7 @@ from host_hygiene.proof import DEFAULT_MANIFEST_LIMIT, AllowEntry
 KINDS = ("owner-root", "owner-process", "age-residue", "tool-command", "command")
 PATH_KINDS = ("owner-root", "owner-process", "age-residue")
 COMMAND_KINDS = ("tool-command", "command")
-REQUIREMENTS = ("not-resident", "no-flock", "visible", "not-tmpdir")
+REQUIREMENTS = ("not-resident", "no-flock", "visible", "not-tmpdir", "not-argv")
 PLATFORMS = ("linux", "macos", "windows")
 SCHEDULERS = ("native", "hook")
 BUILTIN_EVENTS = (
