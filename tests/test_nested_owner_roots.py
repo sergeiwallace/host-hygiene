@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
+import time
 
 import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, run_cli
 
-from host_hygiene import owner, pytest_plugin
+from host_hygiene import classes, owner, pytest_plugin
+
+POSIX_UNREADABLE = pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permission bits that bind the running user",
+)
 
 
 def _nested(depth: int, extra: str = "") -> str:
@@ -210,6 +217,45 @@ def test_given_an_unreadable_record_below_a_dead_root_when_a_pass_runs_then_it_i
     assert top.exists() and broken.exists()
     assert not deep.exists()
     assert report["refused"] == {"owner/nested-unproven": 1, "owner/missing-record": 1}
+
+
+@POSIX_UNREADABLE
+def test_given_a_live_record_in_an_unsearchable_directory_below_a_dead_root_then_it_is_kept(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS)
+    top, _ = _deep_tree(setup, children)
+    holder = children.start()
+    locked = owner.create_root(top / "work", label="live", pid=holder.pid, producer="test")
+    os.chmod(locked, 0o444)
+
+    try:
+        report = _run(capsys, setup)
+    finally:
+        os.chmod(locked, stat.S_IRWXU)
+
+    assert top.exists()
+    assert (locked / owner.OWNER_FILE).exists()
+    assert str(top) not in {d["target"] for d in report["details"] if d["verdict"] == "proved"}
+
+
+def test_given_the_pass_deadline_expires_during_the_nested_proof_then_the_dead_root_is_kept(
+    setup, children, capsys, monkeypatch
+):
+    setup.write(DEEP_PASS)
+    top, _ = _deep_tree(setup, children)
+    real = classes._nested_owner_proof
+
+    def expire_then_prove(where, candidate, klass, ctx):
+        ctx.deadline = time.monotonic() - 1
+        return real(where, candidate, klass, ctx)
+
+    monkeypatch.setattr(classes, "_nested_owner_proof", expire_then_prove)
+
+    report = _run(capsys, setup)
+
+    assert top.exists()
+    assert report["refused"]["owner/nested-unscanned"] >= 1
 
 
 def test_given_a_tree_past_the_entry_bound_when_a_pass_runs_then_the_dead_root_is_kept_unscanned(
