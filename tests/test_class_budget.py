@@ -21,7 +21,10 @@ def aged(path, seconds: float) -> None:
         for name in files:
             os.utime(os.path.join(directory, name), (stamp, stamp))
         os.utime(directory, (stamp, stamp))
-    os.utime(path, (stamp, stamp), follow_symlinks=False)
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+    else:
+        os.utime(path, (stamp, stamp))
 
 
 def entry(setup, name: str, hours: float, size: int = 64 * 1024):
