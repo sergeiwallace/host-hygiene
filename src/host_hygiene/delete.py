@@ -36,8 +36,6 @@ QUARANTINE_MODE = 0o700
 BLOCK_BYTES = 512
 HOLDER_PREFIX = "q"
 SHARING_RETRY_SECONDS = 0.2
-VETO_BATCH = 200
-VETO_TIMEOUT_SECONDS = 60.0
 CHANGED = "changed-after-proof"
 HOLDER_MOVED = "holder-moved"
 HOLDER_UNVERIFIED = "holder-unverified"
@@ -918,30 +916,45 @@ def _restore(tree, holder, qname: str, parent, candidate: Candidate, name: str) 
     raise _Changed("restore-target-exists")
 
 
+@dataclass(frozen=True)
+class VetoVerdict:
+    """One veto call's answer: the paths it printed, or a whole batch it never judged."""
+
+    kept: frozenset[str] = frozenset()
+    unjudged: frozenset[str] = frozenset()
+    reason: str = ""
+
+    def refusal(self, path: str) -> ProofResult | None:
+        if path in self.unjudged:
+            return replace(refused("veto", "unjudged"), detail=self.reason)
+        if path in self.kept:
+            return refused("veto", "kept-by-veto")
+        return None
+
+
 def veto(
     paths: Sequence[str],
     argv: Sequence[str],
     *,
-    timeout: float = VETO_TIMEOUT_SECONDS,
+    timeout: float,
     deadline: float | None = None,
-) -> set[str]:
-    kept: set[str] = set()
-    if not argv:
-        return kept
-    for start in range(0, len(paths), VETO_BATCH):
-        batch = list(paths[start : start + VETO_BATCH])
-        budget = process.bounded_timeout(timeout, deadline)
-        if budget is None:
-            kept.update(batch)
-            continue
-        stdin_text = "\n".join(batch) + "\n"
-        result = process.run_command(argv, timeout=budget[0], stdin_text=stdin_text)
-        if result.returncode != 0:
-            kept.update(batch)
-            continue
-        printed = {line.strip() for line in result.stdout.splitlines() if line.strip()}
-        kept.update(path for path in batch if path in printed)
-    return kept
+) -> VetoVerdict:
+    """Ask *argv* once about *paths*, one per stdin line. An exit 0 keeps exactly the printed
+    paths; a call that cannot start, runs past *timeout* or exits non-zero judges none of them.
+    """
+    if not argv or not paths:
+        return VetoVerdict()
+    batch = list(paths)
+    budget = process.bounded_timeout(timeout, deadline)
+    if budget is None:
+        return VetoVerdict(unjudged=frozenset(batch), reason="not-started")
+    stdin_text = "\n".join(batch) + "\n"
+    result = process.run_command(argv, timeout=budget[0], stdin_text=stdin_text)
+    if result.returncode != 0:
+        reason = result.reason or f"exit-{result.returncode}"
+        return VetoVerdict(unjudged=frozenset(batch), reason=reason)
+    printed = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return VetoVerdict(kept=frozenset(path for path in batch if path in printed))
 
 
 def remove_state_file(path: Path, state_dir: Path) -> bool:

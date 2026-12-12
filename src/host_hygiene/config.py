@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import ntpath
 import os
 import posixpath
@@ -45,6 +46,8 @@ DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
 DEFAULT_NESTED_SCAN_MAX_ENTRIES = 200000
 DEFAULT_MIN_AGE_SECONDS = 21600
 DEFAULT_BUDGET_SCAN_SECONDS = 30.0
+DEFAULT_VETO_BATCH = 200
+DEFAULT_VETO_TIMEOUT_SECONDS = 60.0
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -68,6 +71,8 @@ PACKAGE_KEYS = {
     "state_dir",
     "event_budget_seconds",
     "delete_veto",
+    "veto_batch",
+    "veto_timeout_seconds",
     "scheduler",
     "pre_run",
     "signal_broker",
@@ -166,6 +171,8 @@ class PackageConfig:
     quarantine_grace_seconds: float = DEFAULT_QUARANTINE_GRACE_SECONDS
     residency_unreadable_allow: tuple[AllowEntry, ...] = ()
     over_budget_notify: tuple[str, ...] = ()
+    veto_batch: int = DEFAULT_VETO_BATCH
+    veto_timeout_seconds: float = DEFAULT_VETO_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -536,6 +543,14 @@ def _package(
     if not _number(grace) or grace < MIN_AGE_FLOOR_SECONDS:
         check.add(f"[package] quarantine_grace_seconds must be a number >= {MIN_AGE_FLOOR_SECONDS}")
         grace = DEFAULT_QUARANTINE_GRACE_SECONDS
+    veto_batch = table.get("veto_batch", DEFAULT_VETO_BATCH)
+    if isinstance(veto_batch, bool) or not isinstance(veto_batch, int) or veto_batch < 1:
+        check.add("[package] veto_batch must be an integer >= 1")
+        veto_batch = DEFAULT_VETO_BATCH
+    veto_timeout = table.get("veto_timeout_seconds", DEFAULT_VETO_TIMEOUT_SECONDS)
+    if not _number(veto_timeout) or not 0 < veto_timeout < math.inf:
+        check.add("[package] veto_timeout_seconds must be a finite number > 0")
+        veto_timeout = DEFAULT_VETO_TIMEOUT_SECONDS
     for key in (
         "delete_veto",
         "pre_run",
@@ -575,6 +590,8 @@ def _package(
         over_budget_notify=lists["over_budget_notify"],
         manifest_limit=limit,
         quarantine_grace_seconds=float(grace),
+        veto_batch=veto_batch,
+        veto_timeout_seconds=float(veto_timeout),
         residency_unreadable_allow=_allow_entries(
             table.get("residency_unreadable_allow", []),
             check,

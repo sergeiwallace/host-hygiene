@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -249,21 +249,53 @@ def _path_class(
             found_over = engine.over_budget(candidate, ctx)
             if found_over is not None:
                 report.over_budget.append(found_over)
-    vetoed = delete.veto(
-        [str(c.path) for c in proved],
-        ctx.config.package.delete_veto,
-        deadline=ctx.command_deadline(),
-    )
-    for position, candidate in enumerate(proved):
-        if ctx.expired():
-            _deferred(ctx, report, len(proved) - position)
-            return _done_prefix(ordered, done, after)
+    judged = _Judged(ctx, proved, _path_of)
+    for candidate, refusal in judged:
         done.add(str(candidate.path))
-        if str(candidate.path) in vetoed:
-            report.record(Outcome(str(candidate.path), refused("veto", "kept-by-veto"), "kept"))
+        if refusal is not None:
+            report.record(Outcome(str(candidate.path), refusal, "kept"))
             continue
         report.record(_reclaim_one(engine, ctx, candidate, apply))
+    if judged.stopped_at is not None:
+        _deferred(ctx, report, len(proved) - judged.stopped_at)
+        return _done_prefix(ordered, done, after)
     return None
+
+
+def _path_of(candidate: Candidate) -> str:
+    return str(candidate.path)
+
+
+class _Judged:
+    """Yield each item with its veto refusal, judging at most ``veto_batch`` paths per call.
+
+    A batch is judged only once every item of the batch before it has been yielded, so the
+    caller reclaims a batch before the next veto call starts. Once the pass deadline passes no
+    further batch is judged, and ``stopped_at`` is the position of the first item not yielded.
+    """
+
+    def __init__(self, ctx: RunContext, items: list[Any], path_of: Callable[[Any], str]) -> None:
+        self.ctx = ctx
+        self.items = items
+        self.path_of = path_of
+        self.stopped_at: int | None = None
+
+    def __iter__(self) -> Iterator[tuple[Any, ProofResult | None]]:
+        package = self.ctx.config.package
+        size = package.veto_batch
+        verdict = delete.VetoVerdict()
+        for position, item in enumerate(self.items):
+            if position % size == 0 and not self.ctx.expired():
+                verdict = delete.veto(
+                    [self.path_of(other) for other in self.items[position : position + size]],
+                    package.delete_veto,
+                    timeout=package.veto_timeout_seconds,
+                    deadline=self.ctx.command_deadline(),
+                )
+            if self.ctx.expired():
+                self.stopped_at = position
+                return
+            yield item, verdict.refusal(self.path_of(item))
 
 
 def _bound_proof(
@@ -348,21 +380,13 @@ def _age_class(
         else:
             kept[str(found.path)] = proof
     proved.sort(key=lambda c: (engine.newest(c.path) or 0.0, str(c.path)))
-    vetoed = delete.veto(
-        [str(c.path) for c in proved],
-        ctx.config.package.delete_veto,
-        deadline=ctx.command_deadline(),
-    )
     stop = _TrimStop(ctx)
     gone: set[str] = set()
-    for position, candidate in enumerate(proved):
-        if ctx.expired():
-            _flush(report, kept)
-            _deferred(ctx, report, len(proved) - position)
-            return None
+    judged = _Judged(ctx, proved, _path_of)
+    for candidate, refusal in judged:
         path = str(candidate.path)
-        if path in vetoed:
-            kept[path] = refused("veto", "kept-by-veto")
+        if refusal is not None:
+            kept[path] = refusal
             continue
         volume = active.get(candidate.root)
         if (
@@ -378,6 +402,10 @@ def _age_class(
             stop.changed()
         if outcome.reclaimed or outcome.action == "planned":
             gone.add(path)
+    if judged.stopped_at is not None:
+        _flush(report, kept)
+        _deferred(ctx, report, len(proved) - judged.stopped_at)
+        return None
     if engine.klass.max_bytes is not None:
         remaining = [c for c in found_all if str(c.path) not in gone]
         _budget(engine, ctx, report, apply, remaining, kept)
@@ -418,20 +446,12 @@ def _budget(
             continue
         chosen.append((candidate, size))
         total -= size
-    vetoed = delete.veto(
-        [str(c.path) for c, _ in chosen],
-        ctx.config.package.delete_veto,
-        deadline=ctx.command_deadline(),
-    )
     evicted = planned = 0
-    for position, (candidate, size) in enumerate(chosen):
+    judged = _Judged(ctx, chosen, lambda item: str(item[0].path))
+    for (candidate, size), refusal in judged:
         path = str(candidate.path)
-        if ctx.expired():
-            _deferred(ctx, report, len(chosen) - position)
-            total += sum(size for _, size in chosen[position:])
-            break
-        if path in vetoed:
-            kept[path] = refused("veto", "kept-by-veto")
+        if refusal is not None:
+            kept[path] = refusal
             total += size
             continue
         kept.pop(path, None)
@@ -443,6 +463,9 @@ def _budget(
             planned += 1
         else:
             total += size
+    if judged.stopped_at is not None:
+        _deferred(ctx, report, len(chosen) - judged.stopped_at)
+        total += sum(size for _, size in chosen[judged.stopped_at :])
     if walk.partial:
         state = "unknown"
     else:
