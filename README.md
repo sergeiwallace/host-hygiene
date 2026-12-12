@@ -418,7 +418,8 @@ directory it cannot list or a record whose presence it cannot read, or runs into
 deadline keeps it as `owner/nested-unscanned`. Each pass report counts these under the
 `quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
 --json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
-as before, and one whose owner is proved dead clears on the first pass after its grace.
+as before, and one whose owner is proved dead clears on the first pass after its grace, once
+the other proofs hold (on Windows, see the `MAX_PATH` limit under Platform notes).
 
 `bytes_freed` counts allocated blocks (`st_blocks * 512`) on POSIX, so a sparse file counts
 what it held on disk, not its apparent size. Windows counts the file size.
@@ -614,7 +615,11 @@ root-owned parent, which takes a privilege escalation, and that is outside the m
   never hit.
 - Windows: there is no flock. The lock proof opens each file with an exclusive sharing mode; a
   file another process holds open fails that open and reads as locked. `msvcrt.locking` is a
-  byte-range lock, not a flock, and is not used. Residency uses the Restart Manager. Deletes go
+  byte-range lock, not a flock, and is not used. Residency uses the Restart Manager, which
+  gives no answer for a file path of 260 characters (`MAX_PATH`) or more, so such a candidate
+  reads `residency/restart-manager-unknown` and is kept. The re-proof of a quarantine
+  leftover runs inside a fresh holder, 33 characters deeper, so a deep leftover can stay in
+  quarantine on Windows after its owner is dead; `status --json` lists it. Deletes go
   by handle: the entry is opened with `DELETE`, its identity compared, a read-only bit cleared
   through that handle, and the delete disposition set on the same handle. A sharing violation
   on the open is retried once, then the candidate is refused with `sharing-violation`. Processes are ended with `OpenProcess` and `TerminateProcess` after

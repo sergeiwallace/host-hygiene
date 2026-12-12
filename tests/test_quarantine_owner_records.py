@@ -21,9 +21,10 @@ from test_quarantine import (
     _symlink,
 )
 
-from host_hygiene import classes, delete, owner, proof
+from host_hygiene import classes, delete, owner
 from host_hygiene.run import run_pass
 
+WINDOWS_MAX_PATH = 260
 POSIX_UNREADABLE = pytest.mark.skipif(
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="needs POSIX permission bits that bind the running user",
@@ -109,17 +110,10 @@ def test_given_a_live_owner_record_written_after_the_reproof_when_the_purge_runs
     assert (late / owner.OWNER_FILE).exists()
 
 
-def _residency_evidence(setup, moved: Path, report: dict) -> dict:
+def _reproof_path_length(moved: Path) -> int:
     holder = moved.parent
-    files = proof._candidate_files(holder, proof.RESIDENCY_FILE_LIMIT)
-    found = {
-        "details": report["details"],
-        "files": None if files is None else [str(f.relative_to(holder)) for f in files],
-    }
-    if sys.platform == "win32":
-        found["restart_manager"] = proof._restart_manager_holders(holder)
-    found["next_pass"] = _purge_report(run_pass(setup.load(), "fast"))["refused"]
-    return found
+    deepest = max(len(str(path.relative_to(holder))) for path in holder.rglob("*"))
+    return len(str(holder.parent / f"{delete.HOLDER_PREFIX}-{'0' * 32}" / ("0" * 32))) + 1 + deepest
 
 
 def test_given_that_leftover_after_its_owner_died_when_a_later_pass_runs_then_it_is_purged(
@@ -137,9 +131,11 @@ def test_given_that_leftover_after_its_owner_died_when_a_later_pass_runs_then_it
 
     assert _purge_report(kept)["refused"] == {"owner/nested-owner": 1}
     report = _purge_report(purged)
-    assert (report["reclaimed"], report["refused"]) == (1, {}), _residency_evidence(
-        setup, moved, report
-    )
+    if sys.platform == "win32" and _reproof_path_length(moved) >= WINDOWS_MAX_PATH:
+        assert report["refused"] == {"residency/restart-manager-unknown": 1}, report["details"]
+        assert late.exists()
+        return
+    assert (report["reclaimed"], report["refused"]) == (1, {}), report["details"]
     assert not moved.exists()
     assert os.listdir(setup.root / delete.QUARANTINE_DIR) == []
 
