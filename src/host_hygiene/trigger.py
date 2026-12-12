@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from host_hygiene import classes, health, state
+from host_hygiene._trace import mark
 from host_hygiene.config import Config
 from host_hygiene.run import PassResult, record, run_pass
 from host_hygiene.state import single_flight
@@ -328,6 +329,7 @@ def on_event(
 ) -> TriggerResult:
     if KIND.fullmatch(kind or "") is None or kind not in config.event_kinds:
         return TriggerResult("unknown-kind", kind, reason="kind")
+    mark(f"event:{kind} start")
     origin = source or path or (f"pid:{pid}" if pid is not None else "none")
     instant = time.time() if now is None else now
     try:
@@ -335,6 +337,7 @@ def on_event(
         result = _persist(kind, origin, events_root(config), instant, ready)
     except OSError as error:
         return TriggerResult("persist-failed", kind, reason=_errname(error))
+    mark("event:persisted")
     if not result.acknowledged:
         return result
     try:
@@ -344,5 +347,6 @@ def on_event(
         result.status = "partial"
         result.reason = f"drain-{_errname(error)}"
         return result
+    mark("event:drained")
     result.reason = state
     return result

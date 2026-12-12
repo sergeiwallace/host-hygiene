@@ -14,6 +14,7 @@ from typing import Any
 
 from host_hygiene import delete, history, measure, policy, process, state
 from host_hygiene import proof as _proof
+from host_hygiene._trace import mark
 from host_hygiene.classes import (
     DEAD_SINCE_KEEP_SECONDS,
     AgeResidueClass,
@@ -465,7 +466,9 @@ def _broker_timed_out(outcome: Outcome) -> bool:
 
 
 def _process_class(engine: OwnerProcessClass, ctx: RunContext, report: ClassReport, apply: bool):
+    mark("process_class:candidates-start")
     found_all = list(engine.candidates(ctx))
+    mark(f"process_class:candidates n={len(found_all)}")
     for position, candidate in enumerate(found_all):
         budget = None if ctx.expired() else ctx.command_timeout(process.BROKER_TIMEOUT_SECONDS)
         if budget is None:
@@ -570,7 +573,11 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
             resume = after if index == start else None
             _hold_at(config, pass_name, cursor, result, index, resume, names[index:])
             return
+        mark(
+            f"class:{name} start left={ctx.deadline - time.monotonic() if ctx.deadline else 0:.3f}"
+        )
         report, resume = _run_class(name, ctx, after if index == start else None)
+        mark(f"class:{name} end status={report.status}")
         result.classes.append(report.as_json())
         if report.status == "failing":
             result.outcome = "failing"
@@ -697,7 +704,9 @@ def _locked_pass(
     event_bound: bool,
 ) -> PassResult:
     event_deadline = deadline if event_bound else None
+    mark(f"pass:{pass_name} start left={deadline - time.monotonic():.3f}")
     outcome, reason = _pre_run(config, result.trigger, event_deadline)
+    mark("pass:pre_run")
     if outcome == "failing":
         result.outcome, result.reason = outcome, reason
         return record(config, result)
@@ -707,6 +716,7 @@ def _locked_pass(
         return record(config, result)
     now = time.time()
     measured = _measure(config, now)
+    mark("pass:measure")
     result.volumes = measured.rows
     result.memory = measured.memory
     if outcome == "held":
@@ -715,8 +725,10 @@ def _locked_pass(
         return record(config, result)
     result.pressure = measured.pressured
     seen = visibility if visibility is not None else _proof.scan_visibility()
+    mark("pass:visibility")
     result.visibility = seen.as_json()
     dead_since = DeadSince.load(config.package.state_dir)
+    mark("pass:dead_since")
     ctx = RunContext(
         config,
         now,
@@ -728,13 +740,19 @@ def _locked_pass(
         event_bound=event_bound,
     )
     _classes(config, pass_name, ctx, result)
+    mark("pass:classes")
     _purge_quarantine(config, pass_name, ctx, result)
+    mark("pass:purge")
     _notify_over_budget(config, ctx, result)
+    mark("pass:notify")
     result.event_deadline = event_bound and _any_deferred(result)
     if ctx.unreadable and _residency_unknown(result):
         result.residency_unknown = _proof.unreadable_cause(ctx.unreadable.values())
     dead_since.save(now - DEAD_SINCE_KEEP_SECONDS)
-    return record(config, result)
+    mark("pass:dead_since_saved")
+    done = record(config, result)
+    mark("pass:recorded")
+    return done
 
 
 def run_pass(
@@ -759,6 +777,7 @@ def run_pass(
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
         _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
+    mark(f"run_pass:unlocked pressure={result.pressure} mem={result.memory_pressure}")
     if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 

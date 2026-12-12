@@ -17,6 +17,7 @@ from typing import Any
 import psutil
 
 from host_hygiene import owner
+from host_hygiene._trace import mark
 from host_hygiene.proof import Outcome, ProofResult, refused
 
 KILL_WAIT_SECONDS = 5.0
@@ -125,7 +126,9 @@ def _terminate_broker(
     timeout: float,
 ) -> Outcome:
     target = f"pid:{candidate.pid}"
+    mark("broker:reprove-start")
     proof = reprove()
+    mark("broker:reprove-end")
     if not proof.proved:
         return Outcome(target, proof, "kept")
     if not _root_unchanged(candidate):
@@ -222,7 +225,9 @@ def terminate(
     broker_timeout: float = BROKER_TIMEOUT_SECONDS,
 ) -> Outcome:
     target = f"pid:{candidate.pid}"
+    mark("terminate:reprove-start")
     proof = reprove()
+    mark("terminate:reprove-end")
     if not proof.proved:
         return Outcome(target, proof, "kept")
     route = signal_route(platform)
@@ -255,16 +260,20 @@ def _end_own_child(child: subprocess.Popen) -> None:
     if child.poll() is not None:
         return
     if sys.platform == "win32":
+        mark("end_own_child:start")
         try:
             tree = psutil.Process(child.pid).children(recursive=True)
         except psutil.Error:
             tree = []
+        mark(f"end_own_child:children n={len(tree)} {[m.pid for m in tree]}")
         for member in tree:
             try:
                 member.kill()
             except psutil.Error:
                 pass
+        mark("end_own_child:members-killed")
         child.kill()
+        mark("end_own_child:child-killed")
         return
     try:
         os.killpg(child.pid, signal.SIGKILL)
@@ -288,17 +297,21 @@ def run_command(
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
+    mark(f"run_command:popen timeout={timeout:.3f}")
     try:
         child = subprocess.Popen(list(argv), **options)
     except OSError as error:
         return CommandResult(None, "", str(error), f"spawn-{type(error).__name__}")
+    mark(f"run_command:spawned pid={child.pid}")
     try:
         stdout, stderr = child.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
+        mark("run_command:timeout")
         _end_own_child(child)
         try:
             stdout, stderr = child.communicate(timeout=KILL_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", ""
+        mark(f"run_command:reaped rc={child.returncode}")
         return CommandResult(None, stdout or "", stderr or "", "timeout")
     return CommandResult(child.returncode, stdout or "", stderr or "")
