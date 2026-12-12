@@ -386,7 +386,7 @@ def test_given_two_concurrent_claimers_then_each_item_is_claimed_once_without_er
     def claim():
         start.wait()
         try:
-            results.append(trigger._claim(root, dirs))
+            results.append(trigger._claim(root, dirs, float("inf")))
         except Exception as error:
             errors.append(error)
 

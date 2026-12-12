@@ -100,11 +100,13 @@ def record_exit(
     owners = exit_owner_classes(config, kind)
     if not owners or (pid is None and path is None):
         return None
-    wait = max(klass.grace_seconds for klass in owners)
     named = None if path is None else os.path.normcase(os.path.abspath(path))
-    entries = {
-        entry.path: entry for klass in owners for _, entry in _owner_root_entries(klass, config)
-    }
+    entries: dict[str, os.DirEntry[str]] = {}
+    waits: dict[str, float] = {}
+    for klass in owners:
+        for _, entry in _owner_root_entries(klass, config):
+            entries[entry.path] = entry
+            waits[entry.path] = max(waits.get(entry.path, 0.0), klass.grace_seconds)
     dead_since = DeadSince.load(config.package.state_dir)
     ready = None
     for _, entry in sorted(entries.items()):
@@ -117,7 +119,7 @@ def record_exit(
         if owner.liveness(record) is not owner.Liveness.DEAD:
             continue
         since = dead_since.mark(record, instant)
-        ready = max(ready or 0.0, since + wait)
+        ready = max(ready or 0.0, since + waits[entry.path])
     if ready is not None:
         dead_since.save(instant - DEAD_SINCE_KEEP_SECONDS)
     return ready

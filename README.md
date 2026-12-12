@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.6"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.7"
 ```
 
 ## Releasing
@@ -159,16 +159,27 @@ Class kinds:
   dead for `grace_seconds`, nothing is resident in it, no file in it is locked, and every
   process was visible. The grace clock starts at the first DEAD reading, taken either by a pass
   or by an exit event that names the owner with `--pid` or `--path`. An exit event records that
-  reading at the event's time and waits until it is as old as the largest `grace_seconds` of the
-  `owner-root` and `owner-process` classes in the passes it runs, then runs them within
-  `event_budget_seconds`, so the wait never uses up the budget. When those passes finish inside
-  the budget, the exit itself reaps the root. The whole drain keeps one deadline, the grace wait
-  it actually took plus the budget (never more than the largest grace plus the budget), counted
-  from when it starts, including the rounds for events that arrive while it waits. Those events
-  return at once, and the drain waits out each one's grace inside that limit. An event that
-  names no owner still in its grace (`install`, `pressure`, `manual`) gets the budget alone.
-  When the deadline passes, events still queued stay queued and the passes not yet run are
-  recorded `deferred`, for the next event or fast pass. When a pass in the drain raises an
+  reading at the event's time and stamps its queue item `ready` when the reading is as old as the
+  largest `grace_seconds` of the `owner-root` and `owner-process` classes that hold the owner's
+  roots (since 0.2.7; before, the largest of every such class in the passes the event runs).
+  The drain claims only items that are ready within `event_budget_seconds`, waits for them,
+  then runs their passes within `event_budget_seconds`, so the wait never uses up the budget.
+  When those passes finish inside the budget, the exit itself reaps the root. An item ready
+  later stays in `events/pending` with its `ready` stamp, and the drain never sleeps for it
+  while it holds the worker lock (since 0.2.7; before, it slept out the largest grace, up to an
+  hour, while every other event returned `worker-busy`). The first event or scheduled pass after
+  that time drains it. The whole drain keeps one deadline, the grace wait it actually took plus
+  the budget (never more than twice the budget), counted from when it starts, including the
+  rounds for events that arrive while it waits. Those events return at once with `worker-busy`,
+  and the drain waits out each one's grace inside that limit; before it returns, it looks at the
+  queue again and drains what became ready, so an event that found it busy is not left queued.
+  An event that names no owner still in its grace (`install`, `pressure`, `manual`) gets the
+  budget alone. When the deadline passes, events still queued stay queued and the passes not
+  yet run are recorded `deferred`, for the next event or scheduled pass. `host-hygiene run`
+  (the path every timer takes) first drains the items that are ready now, without waiting for
+  any grace, and reports that drain under `events` (`status` is `drained`, `worker-busy` when
+  an event drain holds the lock, or `partial` with `reason = "drain-<errno>"`); it never runs
+  its own pass inside that drain, and a busy worker never holds it up. When a pass in the drain raises an
   I/O error (since 0.2.3), the event keeps the outcome of every pass that finished, records the
   pass that raised as `error` with the errno name, defers the passes it had not reached, and
   returns `status = "partial"` with `reason = "drain-<errno>"`, exiting 1. A process that dies with no event (a
@@ -504,9 +515,10 @@ Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-rem
 `install`, `pressure`, `low-disk`, `memory-pressure` and `manual`. A host adds its own kind by naming it in a
 pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
-`host-hygiene event` runs the passes before it returns, so it can block for up to the largest
-`grace_seconds` of the `owner-root` and `owner-process` classes plus `event_budget_seconds`
-(the budget alone when no event it drains names an owner still in its grace). An event that
+`host-hygiene event` runs the passes before it returns, so it can block for up to twice
+`event_budget_seconds`: a grace wait of at most the budget, then the budget (the budget alone
+when no event it drains names an owner still in its grace). An owner whose grace is longer is
+reaped by the first event or scheduled pass after its grace ends. An event that
 finds the drain already running returns at once. A hook that must not hold up its caller runs
 the command in the background, for example `host-hygiene event session-end &` in a POSIX shell
 or through `Start-Process` on Windows.

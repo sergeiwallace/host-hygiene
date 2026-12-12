@@ -176,13 +176,25 @@ def _wait_for_grace(items: list[dict], allowance: float) -> float:
     return time.monotonic() - started
 
 
-def _claim(root: Path, dirs: dict[str, Path]) -> list[dict]:
+def _ready_by(path: Path, horizon: float) -> bool:
+    if path.suffix != ".json":
+        return False
+    value = _read_item(path)
+    ready = None if value is None else _ready(value)
+    return ready is None or ready <= horizon
+
+
+def _ready_pending(dirs: dict[str, Path], horizon: float) -> bool:
+    return any(_ready_by(item, horizon) for item in dirs["pending"].iterdir())
+
+
+def _claim(root: Path, dirs: dict[str, Path], horizon: float) -> list[dict]:
     claimed = []
     with single_flight(root / "queue.lock", wait_seconds=LOCK_SECONDS) as held:
         if not held:
             return claimed
         for item in sorted(dirs["pending"].iterdir()):
-            if item.suffix == ".json":
+            if _ready_by(item, horizon):
                 _move(item, dirs["claimed"] / item.name)
         for path in sorted(dirs["claimed"].iterdir()):
             value = _read_item(path)
@@ -280,31 +292,50 @@ def drain(
     budget: float,
     now: float | None = None,
     results: list[dict[str, Any]] | None = None,
+    wait: bool = True,
+    skip: str | None = None,
 ) -> tuple[str, list]:
     root = events_root(config)
     dirs = _dirs(root)
     results = [] if results is None else results
-    with single_flight(root / "worker.lock") as held:
-        if not held:
-            return "worker-busy", results
-        longest = _longest_grace(config)
-        started = time.monotonic()
-        ceiling = started + longest + budget
-        waited = 0.0
-        deadline = started + budget
-        for _ in range(MAX_CLAIM_ROUNDS):
-            if time.monotonic() >= deadline:
-                break
-            items = _claim(root, dirs)
-            if not items:
-                break
-            waited += _wait_for_grace(items, min(longest, ceiling - time.monotonic()))
-            deadline = min(started + waited + budget, ceiling)
-            kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
-            ran: set[str] = set()
-            due = _due(config, kinds, ran, time.time() if now is None else now)
-            _run_due(config, due, ran, deadline, results)
-    return "drained", results
+    longest = min(_longest_grace(config), budget) if wait else 0.0
+    started = time.monotonic()
+    ceiling = started + longest + budget
+    waited = 0.0
+    deadline = started + budget
+    rounds = 0
+    status = "worker-busy"
+    while True:
+        with single_flight(root / "worker.lock") as held:
+            if not held:
+                return status, results
+            status = "drained"
+            while rounds < MAX_CLAIM_ROUNDS and time.monotonic() < deadline:
+                rounds += 1
+                allowance = min(longest, ceiling - time.monotonic())
+                items = _claim(root, dirs, time.time() + allowance)
+                if not items:
+                    break
+                waited += _wait_for_grace(items, allowance)
+                deadline = min(started + waited + budget, ceiling)
+                kinds = {item["kind"] for item in items if isinstance(item.get("kind"), str)}
+                ran: set[str] = set() if skip is None else {skip}
+                due = _due(config, kinds, ran, time.time() if now is None else now)
+                _run_due(config, due, ran, deadline, results)
+        if rounds >= MAX_CLAIM_ROUNDS or time.monotonic() >= deadline:
+            return status, results
+        if not _ready_pending(dirs, time.time() + min(longest, ceiling - time.monotonic())):
+            return status, results
+
+
+def drain_ready(config: Config, *, skip: str | None = None) -> dict[str, Any]:
+    passes: list[dict[str, Any]] = []
+    budget = config.package.event_budget_seconds
+    try:
+        status, _ = drain(config, budget=budget, results=passes, wait=False, skip=skip)
+    except OSError as error:
+        return {"status": "partial", "reason": f"drain-{_errname(error)}", "passes": passes}
+    return {"status": status, "reason": "", "passes": passes}
 
 
 def run_deferred(config: Config, *, skip: str | None = None) -> list[dict[str, Any]]:
