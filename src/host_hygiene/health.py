@@ -45,6 +45,18 @@ def overdue(config: Config, item: PassConfig, now: float) -> bool:
     return success is None or now - success >= item.every_seconds
 
 
+def fresh_for_schedule(config: Config, item: PassConfig, now: float) -> bool:
+    """Whether a scheduled run of *item* skips: the pass sets start_when_fresh = false and its
+    last success ended less than every_seconds minus the longest a unit may run before it
+    (time_budget_seconds plus unit_timeout_margin_seconds). The timer's own interval counts
+    from the start of the last run, so that run's next interval tick always runs."""
+    if item.start_when_fresh is not False:
+        return False
+    success = last_success(config, item.name)
+    longest = item.time_budget_seconds + config.package.unit_timeout_margin_seconds
+    return success is not None and now - success < item.every_seconds - longest
+
+
 @dataclass(frozen=True)
 class PassStatus:
     name: str

@@ -445,8 +445,17 @@ rerun while its last success (as `status` counts it) is within its `every_second
 0.2.7). The event result lists it as `skipped-fresh`, no history record is written, and the
 pass leaves the deferred list, since that success already covers it. The key defaults to false
 for a pass another pass names in `yield_to`, such as a daily backstop the fast pass yields
-to, and to true for every other pass, so an event's own fast pass still starts at once. A
-scheduled run or `run --pass` is not affected.
+to, and to true for every other pass, so an event's own fast pass still starts at once.
+
+The same key holds a scheduled run (since 0.2.7). Every unit `schedule install` writes runs
+`run --pass <name> --scheduled`. Such a run of a pass with `start_when_fresh = false` whose
+last success ended less than `every_seconds - time_budget_seconds -
+unit_timeout_margin_seconds` ago does no work: it records `skipped-fresh` with reason `fresh`
+and trigger `schedule`, and exits 0. The timer keeps `OnActiveSec=2min`, so after a reboot
+or a `daemon-reload` a stale pass still runs within minutes and a fresh one skips at once.
+The window leaves out the longest a unit may run because the timer's interval counts from
+the start of the last run, so the regular tick after a run that used its whole budget still
+runs. A `run --pass` without `--scheduled` always runs.
 
 ## Schedulers
 
