@@ -13,6 +13,9 @@
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </TimeTrigger>
+    <RegistrationTrigger>
+      <Enabled>true</Enabled>
+    </RegistrationTrigger>
     <LogonTrigger>
       <Enabled>true</Enabled>
       <UserId>EXAMPLE-HOST\example-user</UserId>

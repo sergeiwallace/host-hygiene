@@ -275,6 +275,14 @@ within the event budget on every backend; the next event runs whatever is overdu
 | cron | Linux, macOS | one crontab line per pass |
 | hook | any | no OS unit; each `event` also runs every overdue pass |
 
+Each native unit schedules its first run relative to its own activation, never to boot
+(changed in 0.2.0): a systemd timer fires `OnActiveSec=2min` after the timer starts and then
+`OnUnitActiveSec` after each run, a LaunchAgent runs at load (`RunAtLoad`), and a task runs at
+registration (`RegistrationTrigger`) beside its repeating time trigger. Earlier releases
+rendered `OnBootSec=2min`; a timer started after that offset (a user manager started late
+after a reboot) read `elapsed` with no next run and never fired until its service was started
+by hand.
+
 `schedule install` uses the native backend for the platform. When it is unavailable,
 `--fallback cron,hook` tries each in order and prints `state=fallback-cron` or
 `state=fallback-hook`. Windows skips `cron`. A hook backend reached this way is degraded:
