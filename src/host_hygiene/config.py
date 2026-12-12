@@ -302,6 +302,7 @@ class Config:
                     "classes": list(item.classes),
                     "every_seconds": item.every_seconds,
                     "on": list(item.on),
+                    "yield_to": list(item.yield_to),
                 }
                 for name, item in self.passes.items()
             },
