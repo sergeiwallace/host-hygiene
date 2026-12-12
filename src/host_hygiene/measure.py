@@ -9,7 +9,11 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
+
+import psutil
+
+from host_hygiene import proof
 
 MOUNTINFO = "/proc/self/mountinfo"
 QUOTA_TIMEOUT_SECONDS = 3
@@ -99,6 +103,74 @@ class Reading:
             "quota_reason": self.quota.reason,
             "pressure_pct": round(self.pressure_pct, 3),
         }
+
+
+@dataclass(frozen=True)
+class MemoryReading:
+    status: Literal["ok", "unknown"]
+    reason: str = ""
+    available_pct: float | None = None
+    swap_pct: float | None = None
+    top: tuple[dict[str, Any], ...] = ()
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "available_pct": None if self.available_pct is None else round(self.available_pct, 3),
+            "swap_pct": None if self.swap_pct is None else round(self.swap_pct, 3),
+            "top": list(self.top),
+        }
+
+
+def read_memory(top: int) -> MemoryReading:
+    """Available memory and used swap in percent, and the *top* same-user processes (never this
+    one) by resident plus swapped bytes. A reading that fails is ``unknown``."""
+    try:
+        virtual = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        available_pct = 100.0 * virtual.available / virtual.total
+        swap_pct = 100.0 * swap.used / swap.total if swap.total else 0.0
+    except (psutil.Error, OSError, ArithmeticError, AttributeError) as error:
+        return MemoryReading("unknown", type(error).__name__)
+    return MemoryReading("ok", "", available_pct, swap_pct, _largest(top) if top else ())
+
+
+def _largest(count: int) -> tuple[dict[str, Any], ...]:
+    own = os.getpid()
+    me: object = psutil.Process().username() if sys.platform == "win32" else os.getuid()
+    rows = []
+    for process in proof.PROCESS_SOURCE():
+        if process.pid == own or proof._same_user(process, me) is not True:
+            continue
+        try:
+            rss = process.memory_info().rss
+        except psutil.Error:
+            continue
+        rows.append(
+            {
+                "pid": process.pid,
+                "name": proof._label(process),
+                "rss": rss,
+                "swap": _swap_bytes(process.pid),
+            }
+        )
+    rows.sort(key=lambda row: (-(row["rss"] + row["swap"]), row["pid"]))
+    return tuple(rows[:count])
+
+
+def _swap_bytes(pid: int) -> int:
+    """A process's swapped bytes from ``/proc/<pid>/status`` (Linux); 0 where it cannot be read."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("VmSwap:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return 0
+    return 0
 
 
 def errno_name(error: OSError) -> str:

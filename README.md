@@ -108,6 +108,11 @@ critical_pct = 95
 exit_margin_pct = 5
 time_to_full_minutes = 120
 
+[memory]                    # optional: the memory dimension, see Memory and swap
+available_min_pct = 15
+swap_max_pct = 50
+top_processes = 5
+
 [[root]]                    # a directory classes may clean inside
 name = "tmp"
 path = "{tmp}"
@@ -136,6 +141,9 @@ remove_passes = []
 
 [profile.example-host.pressure]
 trim_pct = 60               # an overlay may set trim_pct, and no other [pressure] key
+
+[profile.example-host.memory]
+swap_max_pct = 30           # an overlay may set any [memory] key
 ```
 
 Class kinds:
@@ -278,6 +286,25 @@ exceed `max_bytes` removes a subset of what a complete walk would, and that is a
 the next pass walks again. A dry run or `apply = false` lists budget evictions in `plan` as
 `would_remove` and removes nothing.
 
+### Memory and swap
+
+A `[memory]` table (new in 0.2.0) adds a memory dimension. Every pass that measures its
+volumes also reads available memory and used swap, in percent of their totals (a host with
+no swap reads 0), and records them in the pass record as `memory`, with `pressure` and the
+`top_processes` same-user processes (never the pass itself) with the most resident plus
+swapped bytes: pid, name, `rss` and `swap` (swap is read on Linux and is 0 elsewhere). `status
+--json` shows each pass's last reading. When available memory is below `available_min_pct`, or
+used swap above `swap_max_pct`, a pass that is not a dry run fires the `memory-pressure` event
+once, so the passes whose `on` lists it run, for example the `owner-process` leftovers of dead
+owners and the host's own `command` classes. A pass that the `memory-pressure` event started
+records its reading but never fires the event again, and queued events coalesce as usual. A
+reading that fails is `unknown`, is never pressure and fires nothing.
+
+Nothing is signalled for its size. The listed processes are a report so their owners can act;
+ending a process still needs every `owner-process` proof. `config check` refuses a percentage
+outside 0 to 100 or a negative `top_processes`. Without `[memory]` there is no memory dimension
+and the pass record's `memory` is null.
+
 ### Pressure and pre_run
 
 A pass that runs or is held measures every `[[volume]]` and records the readings with each
@@ -380,7 +407,7 @@ and follows the `apply` setting of the classes that cover the root: a root cover
 what it held on disk, not its apparent size. Windows counts the file size.
 
 Built-in event kinds are `session-end`, `agent-end`, `pytest-end`, `worktree-removed`,
-`install`, `pressure`, `low-disk` and `manual`. A host adds its own kind by naming it in a
+`install`, `pressure`, `low-disk`, `memory-pressure` and `manual`. A host adds its own kind by naming it in a
 pass's `on` list; `host-hygiene event <kind>` then runs that pass.
 
 `host-hygiene event` runs the passes before it returns, so it can block for up to the largest
@@ -448,7 +475,11 @@ or through `Start-Process` on Windows.
 - An owner record with no session id on POSIX refuses its leftover processes with
   `owner-sid-unknown`.
 - A blind run (some process unreadable) keeps every candidate that needs `visible`.
-- `apply = false` plans only. A dry run deletes nothing and fires no pressure pass, held or not.
+- `apply = false` plans only. A dry run deletes nothing and fires no pressure or
+  memory-pressure pass, held or not.
+- The trim tier and class budgets change only which candidates are eligible and in what order;
+  every candidate still passes its class's `require` proofs and the bound delete. The memory
+  dimension signals nothing for size.
 - `pre_run` exiting 75 holds the pass with nothing deleted, though a volume at `act` or
   `critical` by this pass's reading, or filling, still fires the pressure pass; a pass started
   by pressure skips it.

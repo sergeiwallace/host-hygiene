@@ -40,6 +40,7 @@ PRESSURE_STATE_FILE = "pressure-state.json"
 HISTORY_WINDOW_SECONDS = 3600
 PURGE_KINDS = ("owner-root", "age-residue")
 NOTIFY_TIMEOUT_SECONDS = 120.0
+MEMORY_EVENT = "memory-pressure"
 
 
 def history_root(config: Config) -> Path:
@@ -66,6 +67,7 @@ class PassResult:
     residency_unknown: dict[str, Any] | None = None
     event_deadline: bool = False
     over_budget_notice: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -87,7 +89,12 @@ class PassResult:
             "residency_unknown": self.residency_unknown,
             "event_deadline": self.event_deadline,
             "over_budget_notice": self.over_budget_notice,
+            "memory": self.memory,
         }
+
+    @property
+    def memory_pressure(self) -> bool:
+        return bool(self.memory and self.memory.get("pressure"))
 
 
 def _load_pressure_state(config: Config) -> dict[str, Any]:
@@ -119,6 +126,7 @@ class Measured:
     rows: list[dict]
     pressured: bool
     measured_pressure: bool
+    memory: dict[str, Any] | None = None
 
 
 def _measure(config: Config, now: float) -> Measured:
@@ -157,7 +165,20 @@ def _measure(config: Config, now: float) -> Measured:
             }
         )
     _save_pressure_state(config, state)
-    return Measured(readings, rows, pressured, measured_pressure)
+    return Measured(readings, rows, pressured, measured_pressure, _memory(config))
+
+
+def _memory(config: Config) -> dict[str, Any] | None:
+    """The pass's memory reading, with ``pressure`` set when available memory is below its
+    floor or used swap above its ceiling. An unknown reading is never pressure."""
+    limits = config.memory
+    if limits is None:
+        return None
+    reading = measure.read_memory(limits.top_processes)
+    pressure = reading.status == "ok" and (
+        reading.available_pct < limits.available_min_pct or reading.swap_pct > limits.swap_max_pct
+    )
+    return {**reading.as_json(), "pressure": pressure}
 
 
 @dataclass
@@ -655,6 +676,7 @@ def _locked_pass(
     now = time.time()
     measured = _measure(config, now)
     result.volumes = measured.rows
+    result.memory = measured.memory
     if outcome == "held":
         result.outcome, result.reason = outcome, reason
         result.pressure = measured.measured_pressure
@@ -705,8 +727,11 @@ def run_pass(
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
         _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
-    if follow_pressure and not dry_run and result.pressure and trigger != "pressure":
+    if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 
-        events.on_event("pressure", config=config, source=f"pass:{pass_name}")
+        if result.pressure and trigger != "pressure":
+            events.on_event("pressure", config=config, source=f"pass:{pass_name}")
+        if result.memory_pressure and trigger != MEMORY_EVENT:
+            events.on_event(MEMORY_EVENT, config=config, source=f"pass:{pass_name}")
     return result

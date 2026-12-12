@@ -34,6 +34,7 @@ BUILTIN_EVENTS = (
     "install",
     "pressure",
     "low-disk",
+    "memory-pressure",
     "manual",
 )
 MIN_AGE_FLOOR_SECONDS = 600
@@ -50,7 +51,18 @@ PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 CONFIG_ENV = "HOST_HYGIENE_CONFIG"
 RUNTIME_PLACEHOLDERS = ("volume", "shortfall_bytes")
 
-TOP_KEYS = {"package", "volume", "pressure", "root", "class", "pass", "profile", "vars"}
+TOP_KEYS = {
+    "package",
+    "volume",
+    "pressure",
+    "memory",
+    "root",
+    "class",
+    "pass",
+    "profile",
+    "vars",
+}
+MEMORY_KEYS = {"available_min_pct", "swap_max_pct", "top_processes"}
 PACKAGE_KEYS = {
     "apply",
     "state_dir",
@@ -121,6 +133,7 @@ PROFILE_KEYS = {
     "scheduler",
     "apply",
     "pressure",
+    "memory",
     "remove_classes",
     "remove_passes",
     "class",
@@ -186,6 +199,13 @@ class Pressure:
 
 
 @dataclass(frozen=True)
+class Memory:
+    available_min_pct: float = 15.0
+    swap_max_pct: float = 50.0
+    top_processes: int = 5
+
+
+@dataclass(frozen=True)
 class ClassConfig:
     name: str
     kind: str
@@ -233,6 +253,7 @@ class Config:
     profile: str | None = None
     platform: str | None = None
     vars: Mapping[str, str] = field(default_factory=dict)
+    memory: Memory | None = None
 
     def class_apply(self, klass: ClassConfig) -> bool:
         return self.package.apply if klass.apply is None else klass.apply
@@ -257,6 +278,7 @@ class Config:
             "roots": {name: str(item.path) for name, item in self.roots.items()},
             "volumes": {item.name: str(item.path) for item in self.volumes},
             "pressure": dataclasses.asdict(self.pressure),
+            "memory": None if self.memory is None else dataclasses.asdict(self.memory),
             "classes": {
                 name: {"kind": item.kind, "apply": self.class_apply(item), **_tuning(item)}
                 for name, item in self.classes.items()
@@ -458,6 +480,10 @@ def _merge_overlay(
         )
         base = document.get("pressure", {})
         merged["pressure"] = {**(base if isinstance(base, dict) else {}), **tuned}
+    if "memory" in overlay:
+        tuned = check.keys(overlay["memory"], MEMORY_KEYS, f"[profile.{profile}.memory]")
+        base = document.get("memory", {})
+        merged["memory"] = {**(base if isinstance(base, dict) else {}), **tuned}
     merged["class"] = classes
     merged["pass"] = passes
     return merged, overlay
@@ -598,6 +624,27 @@ def _pressure(check: _Checker, raw: object) -> Pressure:
         check.add(f"[pressure] {error}")
         return Pressure()
     return pressure
+
+
+def _memory(check: _Checker, raw: object) -> Memory | None:
+    if raw is None:
+        return None
+    table = check.keys(raw, MEMORY_KEYS, "[memory]")
+    values: dict[str, Any] = {}
+    for key in ("available_min_pct", "swap_max_pct"):
+        if key in table:
+            value = table[key]
+            if not _number(value) or not 0 <= value <= 100:
+                check.add(f"[memory] {key} must be a number from 0 to 100")
+                continue
+            values[key] = float(value)
+    if "top_processes" in table:
+        count = table["top_processes"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            check.add("[memory] top_processes must be an integer of 0 or more")
+        else:
+            values["top_processes"] = count
+    return Memory(**values)
 
 
 def _seconds(check: _Checker, raw: dict, key: str, default: float, where: str, *, zero: bool):
@@ -813,6 +860,7 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
     roots = _locations(check, document.get("root"), "[[root]]", ROOT_KEYS, expand)
     root_names = {item.name for item in roots}
     pressure = _pressure(check, document.get("pressure"))
+    memory = _memory(check, document.get("memory"))
     classes: dict[str, ClassConfig] = {}
     for raw in check.tables(document.get("class"), "[[class]]"):
         klass = _class(check, raw, root_names, {v.name for v in volumes}, expand)
@@ -858,6 +906,7 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         profile=profile,
         platform=overlay.get("platform") if overlay else None,
         vars=dict(variables),
+        memory=memory,
     )
 
 
