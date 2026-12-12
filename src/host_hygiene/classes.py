@@ -342,7 +342,8 @@ class NestedWalk:
     the order is the same on every pass. When *deadline* stops it, ``stopped_at`` is the first
     directory it had not finished listing: every directory before it in walk order has been
     listed. A walk given that directory as *resume* lists again only the directories on the way
-    down to it, then goes on from it.
+    down to it, then goes on from it. A walk stopped on that way down hands *resume* back
+    unchanged, so the cursor never moves backwards.
 
     *deadline* is the class's share, and it binds only once the walk has finished listing a
     directory off the way down to *resume*, which is the unit the cursor records. Until then
@@ -365,11 +366,18 @@ class NestedWalk:
         self.hard = hard
         self.advanced = False
         self.resume = _resume_parts(top, resume)
+        self.resume_at = str(resume) if self.resume else None
         self.stopped_at: str | None = None
 
     def binding(self) -> float | None:
         """The deadline that stops the walk now: the share once it has advanced, else *hard*."""
         return self.deadline if self.advanced else self.hard
+
+    def _stop(self, directory: str) -> None:
+        """Record where the next walk resumes. A walk stopped before it got past *resume* keeps
+        *resume*: the directory it stopped in is on the way down to it, and resuming there
+        would throw away every directory the earlier walks got through."""
+        self.stopped_at = directory if self.advanced or self.resume_at is None else self.resume_at
 
     def __iter__(self) -> Iterator[os.DirEntry[str]]:
         try:
@@ -381,14 +389,14 @@ class NestedWalk:
         while stack:
             directory, level, on_path = stack.pop()
             if past(self.binding()):
-                self.stopped_at = directory
+                self._stop(directory)
                 return
             try:
                 found = listing(directory, self.binding())
             except OSError:
                 continue
             if found is None:
-                self.stopped_at = directory
+                self._stop(directory)
                 return
             ahead = on_path and level < len(self.resume)
             below = []
@@ -398,7 +406,7 @@ class NestedWalk:
                 if ahead and entry.name < self.resume[level]:
                     continue
                 if past(self.binding()):
-                    self.stopped_at = directory
+                    self._stop(directory)
                     return
                 above = ahead and entry.name == self.resume[level] and level + 1 < len(self.resume)
                 if not above:

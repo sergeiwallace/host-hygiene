@@ -11,6 +11,8 @@ import pytest
 from conftest import TIME_SCALE, cli_json, run_cli
 
 from host_hygiene import owner
+from host_hygiene.classes import NestedWalk
+from host_hygiene.config import ClassConfig
 
 READ_SECONDS = 0.05 * TIME_SCALE
 SLACK_SECONDS = 1.5 * TIME_SCALE
@@ -240,3 +242,20 @@ def test_given_a_share_shorter_than_one_directory_read_when_passes_repeat_then_e
             break
 
     assert sorted(set(planned)) == sorted(str(path) for path in dead)
+
+
+def test_given_a_walk_cut_on_its_way_back_to_the_cursor_then_it_keeps_the_cursor(tmp_path):
+    """A pass can reach the nested walk with almost no time left, and the deadline can cut it
+    while it re-reads the directories down to its cursor. It must hand back the cursor it was
+    given, never the directory it stopped in, or the next pass starts over and the scan loses
+    every directory the earlier passes got through."""
+    top = tmp_path / "session"
+    for index in range(4):
+        (top / f"d{index:03d}").mkdir(parents=True)
+    resume = top / "d002"
+    klass = ClassConfig(name="scratch", kind="owner-root", nested_depth=2)
+
+    walk = NestedWalk(top, klass, time.monotonic(), resume, hard=time.monotonic())
+
+    assert list(walk) == []
+    assert walk.stopped_at == str(resume)
