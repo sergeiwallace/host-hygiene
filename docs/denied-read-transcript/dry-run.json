@@ -359,7 +359,7 @@
           "inodes": 0,
           "reason": "too-young",
           "stage": "age",
-          "target": "/tmp/ai-harness-pytest-runs",
+          "target": "/tmp/<test-runs>",
           "verdict": "refused"
         }
       ],
@@ -404,7 +404,7 @@
           "inodes": 0,
           "reason": "unreadable-same-user-process",
           "stage": "residency",
-          "target": "/tmp/aih-wmacc-uv-cache",
+          "target": "/tmp/<uv-cache>",
           "verdict": "refused"
         },
         {
