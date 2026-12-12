@@ -484,6 +484,40 @@ class AllowEntry:
     root_parent: str = ""
     parent_exe: str = ""
     started_within_seconds: float = 0.0
+    unit: str = ""
+
+
+def _read_proc_text(pid: int, name: str) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/{name}").read_text()
+    except OSError:
+        return None
+
+
+def _read_cgroup(pid: int) -> str | None:
+    return _read_proc_text(pid, "cgroup")
+
+
+CGROUP_READER: Callable[[int], str | None] = _read_cgroup
+
+
+def _unit_matches(process: psutil.Process, entry: AllowEntry) -> bool:
+    """A process in a declared user unit's cgroup under this user's own manager."""
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return False
+    text = CGROUP_READER(process.pid)
+    if text is None:
+        return False
+    uid = os.getuid()
+    manager = f"user@{uid}.service"
+    prefix = ["", "user.slice", f"user-{uid}.slice", manager]
+    for line in text.splitlines():
+        if not line.startswith("0::"):
+            continue
+        parts = line[3:].split("/")
+        if parts[:4] == prefix and entry.unit in parts[4:]:
+            return True
+    return False
 
 
 def _root_owned_unwritable(path: str) -> bool:
@@ -582,6 +616,8 @@ def _allowed(
 ) -> bool:
     for entry in allow:
         if entry.exe and _exe_matches(process, entry.exe):
+            return True
+        if entry.unit and _unit_matches(process, entry):
             return True
         if entry.name and entry.root_parent and _parent_matches(process, entry, table):
             return True

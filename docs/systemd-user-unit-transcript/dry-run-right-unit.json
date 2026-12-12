@@ -1,0 +1,559 @@
+{
+  "classes": [
+    {
+      "bytes_freed": 0,
+      "class": "session-leftovers",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "owner-process",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "orphan-wait-loops",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "orphan-wait-loops",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "orphan-hog-groups",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "orphan-hog-groups",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "groups": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "stray-floating-panes",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "stray-floating-panes",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "session-scratch",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "flock",
+          "target": "/tmp/hh-cx-59shwms2",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "manifest",
+          "target": "/tmp/hh-cx-vjy_e5yj",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "flock",
+          "target": "/tmp/hh-cx-wc3x32jq",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "/tmp/hh-cx-y_phov66/hh-pytest-wjq9ijkc",
+          "inodes": 0,
+          "reason": "nested-owner",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66/hh-pytest-oydremuv",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66/hh-pytest-wjq9ijkc",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "alive",
+          "stage": "owner",
+          "target": "/tmp/hh-proof-alive-dccm30dy",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-gul09mg7",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-gul09mg7/hh-cx-3f3thdpk",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-hknl16mn",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-mvohvzse",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-ycugi661",
+          "verdict": "refused"
+        },
+        {
+          "action": "planned",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "all-checks-held",
+          "stage": "proof",
+          "target": "/tmp/hh-proof-rsqm832l",
+          "verdict": "proved"
+        },
+        {
+          "action": "planned",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "all-checks-held",
+          "stage": "proof",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-pytest-decemi04",
+          "verdict": "proved"
+        }
+      ],
+      "kind": "owner-root",
+      "nested_scan": {
+        "next": null,
+        "status": "complete"
+      },
+      "over_budget": [],
+      "plan": [
+        "/tmp/hh-proof-rsqm832l",
+        "/tmp/hh-session-uwgzdkvl/hh-pytest-decemi04"
+      ],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "flock/unknown": 2,
+        "manifest/unknown": 4,
+        "owner/alive": 1,
+        "owner/nested-owner": 1,
+        "owner/unknown": 5
+      },
+      "status": "completed",
+      "would_remove": 2
+    },
+    {
+      "bytes_freed": 0,
+      "class": "attest-scratch",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "owner-root",
+      "nested_scan": {
+        "next": null,
+        "status": "complete"
+      },
+      "over_budget": [],
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "attest-residue",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 21474836480,
+        "measured_bytes": 0,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "tmp-residue",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "trim": {
+        "active": true,
+        "min_age_seconds": 7200.0,
+        "roots": {
+          "tmp": {
+            "state": "active",
+            "volume": "tmp"
+          }
+        }
+      },
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 10737418240,
+        "measured_bytes": 92082176,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "test-artifacts",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "age",
+          "target": "/tmp/example-harness-pytest-runs",
+          "verdict": "refused"
+        }
+      ],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "age/unknown": 1
+      },
+      "status": "completed",
+      "trim": {
+        "active": true,
+        "min_age_seconds": 7200.0,
+        "roots": {
+          "tmp": {
+            "state": "active",
+            "volume": "tmp"
+          }
+        }
+      },
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 10737418240,
+        "measured_bytes": 272637952,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "tmp-tool-caches",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "kept-by-veto",
+          "stage": "veto",
+          "target": "/tmp/example-uv-cache",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "age",
+          "target": "/tmp/cx-uv-cache",
+          "verdict": "refused"
+        }
+      ],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "age/unknown": 1,
+        "veto/kept-by-veto": 1
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "quarantine-purge",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "quarantine",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    }
+  ],
+  "dry_run": true,
+  "ended": 1797078076.8134277,
+  "event_deadline": false,
+  "memory": {
+    "available_pct": 72.963,
+    "pressure": false,
+    "reason": "",
+    "status": "ok",
+    "swap_pct": 0.0,
+    "top": [
+      {
+        "name": "dolt",
+        "pid": 3816663,
+        "rss": 2727088128,
+        "swap": 0
+      },
+      {
+        "name": "claude",
+        "pid": 129625,
+        "rss": 938819584,
+        "swap": 0
+      },
+      {
+        "name": "python",
+        "pid": 1107810,
+        "rss": 546410496,
+        "swap": 0
+      },
+      {
+        "name": "airflow api_server -- host:127.0.0.1 port:8080",
+        "pid": 1323196,
+        "rss": 322920448,
+        "swap": 0
+      },
+      {
+        "name": "airflow",
+        "pid": 1324898,
+        "rss": 243027968,
+        "swap": 0
+      }
+    ]
+  },
+  "outcome": "completed",
+  "over_budget_notice": null,
+  "pass": "fast",
+  "pressure": true,
+  "reason": "",
+  "residency_unknown": null,
+  "started": 1797078067.3096058,
+  "trigger": "manual",
+  "visibility": {
+    "blind": 0,
+    "readable": 67,
+    "reason": "",
+    "state": "visible"
+  },
+  "volumes": [
+    {
+      "bytes_avail": 25775013888,
+      "bytes_pct": 23.55,
+      "bytes_total": 33714909184,
+      "bytes_used": 7939895296,
+      "device": 33,
+      "inodes_pct": 91.38,
+      "name": "tmp",
+      "path": "/tmp",
+      "pressure_pct": 91.38,
+      "quota_pct": null,
+      "quota_reason": "tmpfs-quota-not-mounted",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "critical",
+      "time_to_full_seconds": null,
+      "trim_exit_pct": 65.0
+    },
+    {
+      "bytes_avail": 867012186112,
+      "bytes_pct": 16.388,
+      "bytes_total": 1080988205056,
+      "bytes_used": 169939640320,
+      "device": 65028,
+      "inodes_pct": 2.411,
+      "name": "home",
+      "path": "/home/user",
+      "pressure_pct": 16.388,
+      "quota_pct": null,
+      "quota_reason": "ESRCH",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "below_warn",
+      "time_to_full_seconds": 31869458.490996175,
+      "trim_exit_pct": 65.0
+    },
+    {
+      "bytes_avail": 867012186112,
+      "bytes_pct": 16.388,
+      "bytes_total": 1080988205056,
+      "bytes_used": 169939640320,
+      "device": 65028,
+      "inodes_pct": 2.411,
+      "name": "uv-cache",
+      "path": "/home/user/.cache/uv",
+      "pressure_pct": 16.388,
+      "quota_pct": null,
+      "quota_reason": "ESRCH",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "below_warn",
+      "time_to_full_seconds": 31869458.490996175,
+      "trim_exit_pct": 65.0
+    }
+  ]
+}

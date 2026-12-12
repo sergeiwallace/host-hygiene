@@ -13,7 +13,7 @@ import psutil
 import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, dead_owner_root, run_cli
 
-from host_hygiene import proof
+from host_hygiene import config, proof
 from host_hygiene.run import run_pass
 
 CHILD_PID = 4_000_000
@@ -628,3 +628,112 @@ def test_given_unreadable_processes_then_run_and_status_name_them_with_a_cap(
     assert f"pid {CHILD_PID}\thelper0\tunreadable" in text
     assert "and 5 more" in text
     assert "residency_unreadable_allow" in text
+
+
+def _unit_cgroup(unit: str, *, uid: int | None = None, manager: str | None = None) -> str:
+    uid = _user() if uid is None else uid
+    manager = f"user@{uid}.service" if manager is None else manager
+    return f"0::/user.slice/user-{uid}.slice/{manager}/app.slice/{unit}\n"
+
+
+def _unit_entry(unit: str) -> str:
+    return f'[{{ systemd_user_unit = "{unit}" }}]'
+
+
+@LINUX_ONLY
+def test_given_a_process_in_the_declared_user_unit_then_the_root_is_reaped(
+    setup, children, source, monkeypatch
+):
+    source(_child(), _parent())
+    text = _unit_cgroup("airflow-scheduler.service")
+    monkeypatch.setattr(proof, "CGROUP_READER", lambda pid: text)
+
+    root, report = _run(setup, children, _unit_entry("airflow-scheduler.service"))
+
+    assert not root.exists()
+    assert report["reclaimed"] == 1
+
+
+@LINUX_ONLY
+@pytest.mark.parametrize(
+    "text",
+    [
+        _unit_cgroup("other.service"),
+        _unit_cgroup("airflow-scheduler.service.d"),
+        _unit_cgroup("airflow-scheduler.service", uid=_user() + 1),
+        _unit_cgroup("airflow-scheduler.service", manager="user@0.service"),
+        "0::/system.slice/airflow-scheduler.service\n",
+        "12:cpu:/user.slice/x\n",
+        "",
+    ],
+)
+def test_given_a_cgroup_outside_the_declared_unit_then_the_root_is_kept(
+    setup, children, source, monkeypatch, text
+):
+    source(_child(), _parent())
+    monkeypatch.setattr(proof, "CGROUP_READER", lambda pid: text)
+
+    root, report = _run(setup, children, _unit_entry("airflow-scheduler.service"))
+
+    _kept(root, report)
+
+
+@LINUX_ONLY
+def test_given_an_unreadable_cgroup_then_the_declared_unit_does_not_match(
+    setup, children, source, monkeypatch
+):
+    source(_child(), _parent())
+    monkeypatch.setattr(proof, "CGROUP_READER", lambda pid: None)
+
+    root, report = _run(setup, children, _unit_entry("airflow-scheduler.service"))
+
+    _kept(root, report)
+
+
+@LINUX_ONLY
+@pytest.mark.parametrize(
+    "allow",
+    [
+        '[{ systemd_user_unit = "airflow-scheduler" }]',
+        '[{ systemd_user_unit = "airflow.timer" }]',
+        '[{ systemd_user_unit = "a/b.service" }]',
+        "[{ systemd_user_unit = 1 }]",
+        '[{ systemd_user_unit = "x.service", name = "x" }]',
+    ],
+)
+def test_given_a_malformed_systemd_user_unit_entry_when_checked_then_config_check_refuses_it(
+    setup, capsys, allow
+):
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {allow}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "residency_unreadable_allow[0]" in err
+
+
+@LINUX_ONLY
+def test_given_a_systemd_user_unit_entry_when_checked_on_linux_then_config_check_accepts_it(
+    setup, capsys
+):
+    setup.write(
+        OWNER_ROOT_PASS,
+        package=f"residency_unreadable_allow = {_unit_entry('airflow-scheduler.service')}",
+    )
+
+    code, _, _ = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 0
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_given_a_systemd_user_unit_entry_on_another_os_when_checked_then_config_check_refuses_it(
+    setup, capsys, monkeypatch, platform
+):
+    monkeypatch.setattr(config, "current_platform", lambda: platform)
+    setup.write(OWNER_ROOT_PASS, package=f"residency_unreadable_allow = {_unit_entry('x.service')}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "the systemd_user_unit form is Linux only" in err

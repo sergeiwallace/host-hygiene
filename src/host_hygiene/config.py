@@ -376,9 +376,10 @@ def default_path() -> Path:
 
 ALLOW_FORMS = (
     '{ exe = "/abs/path" }, { name = "x", root_parent = "y" } or '
-    '{ name = "x", parent_exe = "/abs/path", started_within_seconds = N }'
+    '{ name = "x", parent_exe = "/abs/path", started_within_seconds = N } or '
+    '{ systemd_user_unit = "name.service" } (Linux only)'
 )
-ALLOW_STRING_KEYS = {"exe", "name", "root_parent", "parent_exe"}
+ALLOW_STRING_KEYS = {"exe", "name", "root_parent", "parent_exe", "systemd_user_unit"}
 START_WINDOW_LIMIT_SECONDS = 10
 
 
@@ -403,6 +404,14 @@ def _allow_entries(value: Any, check: Any, platform: str) -> tuple[AllowEntry, .
                 check.add(f"{at}: exe must be an absolute path")
             else:
                 entries.append(AllowEntry(exe=os.path.normpath(item["exe"])))
+        elif keys == {"systemd_user_unit"}:
+            unit = item["systemd_user_unit"]
+            if platform != "linux":
+                check.add(f"{at}: the systemd_user_unit form is Linux only")
+            elif "/" in unit or not unit.endswith(".service"):
+                check.add(f"{at}: systemd_user_unit must name a .service unit, such as x.service")
+            else:
+                entries.append(AllowEntry(unit=unit))
         elif keys == {"name", "root_parent"}:
             if platform == "windows":
                 check.add(f"{at}: the name and root_parent form is POSIX only")
