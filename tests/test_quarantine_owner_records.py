@@ -298,7 +298,7 @@ def test_given_a_root_no_owner_root_class_covers_then_a_dead_record_waits_sixty_
     assert not moved.exists()
 
 
-def test_given_the_pass_deadline_expires_during_the_purge_proof_then_the_leftover_is_kept(
+def test_given_the_pass_deadline_expires_during_the_purge_proof_then_the_leftover_is_deferred(
     setup, children, monkeypatch
 ):
     setup.write(OWNER_ROOT_PASS)
@@ -315,7 +315,9 @@ def test_given_the_pass_deadline_expires_during_the_purge_proof_then_the_leftove
 
     result = run_pass(setup.load(), "fast")
 
-    assert _purge_report(result)["refused"] == {"owner/nested-unscanned": 1}
+    report = _purge_report(result)
+    assert report["refused"] == {}
+    assert (report["status"], report["deferred"]) == ("deferred", 1)
     assert moved.exists()
 
 

@@ -30,6 +30,7 @@ from host_hygiene.proof import (
     Unreadable,
     Visibility,
     flock_state,
+    past,
     real_dir,
     refused,
     tree_entries,
@@ -278,7 +279,7 @@ def _is_owner_root(entry: os.DirEntry[str]) -> bool:
 
 
 def _owner_root_entries(
-    klass: ClassConfig, config: Config
+    klass: ClassConfig, config: Config, deadline: float | None = None
 ) -> Iterable[tuple[Path, os.DirEntry[str]]]:
     for root in _root_paths(klass, config):
         for entry in _entries(root):
@@ -286,7 +287,7 @@ def _owner_root_entries(
                 continue
             yield root, entry
             if klass.nested_depth > 0:
-                for inner in _nested_owner_roots(Path(entry.path), klass):
+                for inner in _nested_owner_roots(Path(entry.path), klass, deadline):
                     yield root, inner
 
 
@@ -312,7 +313,9 @@ def _record_presence(directory: str) -> bool | None:
     return True
 
 
-def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[str]]:
+def _nested_owner_roots(
+    top: Path, klass: ClassConfig, deadline: float | None = None
+) -> Iterable[os.DirEntry[str]]:
     try:
         info = os.lstat(top)
     except OSError:
@@ -320,6 +323,8 @@ def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[s
     stack = [(top, 0)]
     seen = 0
     while stack:
+        if past(deadline):
+            return
         directory, level = stack.pop()
         for entry in _entries(directory):
             seen += 1
@@ -475,7 +480,7 @@ class QuarantinePurge:
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = _quarantined_at(where)
+            newest = _quarantined_at(where, ctx.deadline)
             if newest is None:
                 return refused("age", "unknown")
             if ctx.now - newest < ctx.config.package.quarantine_grace_seconds:
@@ -484,13 +489,17 @@ class QuarantinePurge:
         if refusal is not None:
             return refusal
         refusal = _residency_and_flock(
-            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+            where,
+            snapshot or ctx.fresh_snapshot(),
+            residency=True,
+            flock=True,
+            deadline=ctx.deadline,
         )
         return refusal or PROVED
 
 
-def _quarantined_at(path: Path) -> float | None:
-    newest = _newest_mtime(path)
+def _quarantined_at(path: Path, deadline: float | None = None) -> float | None:
+    newest = _newest_mtime(path, deadline)
     if newest is None or sys.platform == "win32":
         return newest
     try:
@@ -509,7 +518,12 @@ def _unreadable_detail(found) -> str:
 
 
 def _residency_and_flock(
-    path: Path, snapshot: ResidencySnapshot, *, residency: bool, flock: bool
+    path: Path,
+    snapshot: ResidencySnapshot,
+    *,
+    residency: bool,
+    flock: bool,
+    deadline: float | None = None,
 ) -> ProofResult | None:
     if residency:
         found = snapshot.residents(path)
@@ -519,7 +533,7 @@ def _residency_and_flock(
             reason = refused("residency", found.reason or "unknown")
             return dataclasses.replace(reason, detail=_unreadable_detail(found))
     if flock:
-        state = flock_state(path)
+        state = flock_state(path, deadline)
         if state == "held":
             return refused("flock", "held")
         if state == "unknown":
@@ -625,7 +639,7 @@ class OwnerRootClass:
         }
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
-        for root, entry in _owner_root_entries(self.klass, ctx.config):
+        for root, entry in _owner_root_entries(self.klass, ctx.config, ctx.deadline):
             yield Candidate(Path(entry.path), root, self.name)
 
     def prove(
@@ -645,19 +659,23 @@ class OwnerRootClass:
             if refusal is not None:
                 return refusal
         refusal = _residency_and_flock(
-            where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
+            where,
+            snapshot or ctx.fresh_snapshot(),
+            residency=True,
+            flock=True,
+            deadline=ctx.deadline,
         )
         return refusal or PROVED
 
 
-def _newest_mtime(path: Path) -> float | None:
+def _newest_mtime(path: Path, deadline: float | None = None) -> float | None:
     try:
         info = os.lstat(path)
     except OSError:
         return None
     newest = info.st_mtime
     if real_dir(info):
-        entries = tree_entries(path, AGE_ENTRY_LIMIT)
+        entries = tree_entries(path, AGE_ENTRY_LIMIT, deadline)
         if entries is None:
             return None
         for entry in entries:
@@ -705,9 +723,9 @@ class AgeResidueClass:
         self._keep = compile_patterns(klass.exclude)
         self._newest: dict[Path, float | None] = {}
 
-    def newest(self, path: Path) -> float | None:
+    def newest(self, path: Path, deadline: float | None = None) -> float | None:
         if path not in self._newest:
-            self._newest[path] = _newest_mtime(path)
+            self._newest[path] = _newest_mtime(path, deadline)
         return self._newest[path]
 
     @property
@@ -799,7 +817,7 @@ class AgeResidueClass:
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
-            newest = self.newest(where)
+            newest = self.newest(where, ctx.deadline)
             if newest is None:
                 return refused("age", "unknown")
             floor = self.klass.min_age_seconds if min_age is None else min_age
@@ -810,6 +828,7 @@ class AgeResidueClass:
             snapshot or ctx.fresh_snapshot(),
             residency="not-resident" in self.klass.require,
             flock="no-flock" in self.klass.require,
+            deadline=ctx.deadline,
         )
         if refusal is None and "not-tmpdir" in self.klass.require:
             markers = ctx.tmpdirs() if path is None else ctx.fresh_tmpdirs()

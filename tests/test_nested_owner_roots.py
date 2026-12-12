@@ -255,7 +255,9 @@ def test_given_the_pass_deadline_expires_during_the_nested_proof_then_the_dead_r
     report = _run(capsys, setup)
 
     assert top.exists()
-    assert report["refused"]["owner/nested-unscanned"] >= 1
+    assert report["status"] == "deferred"
+    assert report["deferred"] >= 1
+    assert str(top) not in {d["target"] for d in report["details"]}
 
 
 def test_given_a_tree_past_the_entry_bound_when_a_pass_runs_then_the_dead_root_is_kept_unscanned(

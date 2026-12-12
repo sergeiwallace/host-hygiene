@@ -226,6 +226,9 @@ def _path_class(
     engine: Any, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
 ) -> str | None:
     found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
+    if ctx.expired():
+        _deferred(ctx, report, len(found_all))
+        return after
     if after is not None:
         found_all = [c for c in found_all if str(c.path) > after]
     ordered = [str(c.path) for c in found_all]
@@ -236,6 +239,9 @@ def _path_class(
             _deferred(ctx, report, len(found_all) - position)
             return _done_prefix(ordered, done, after)
         candidate, proof = _bound_proof(engine, ctx, found)
+        if _cut_short(ctx, proof):
+            _deferred(ctx, report, len(found_all) - position)
+            return _done_prefix(ordered, done, after)
         if proof.proved:
             proved.append(candidate)
             continue
@@ -319,10 +325,16 @@ class _Judged:
             position = end
 
 
+def _cut_short(ctx: RunContext, proof: ProofResult) -> bool:
+    """Whether a refusal may come from a walk the pass deadline stopped, so the candidate is
+    deferred to the next pass rather than kept on a verdict nobody reached."""
+    return not proof.proved and ctx.expired()
+
+
 def _bound_proof(
     engine: Any, ctx: RunContext, found: Candidate, **floor: float | None
 ) -> tuple[Candidate | None, ProofResult]:
-    candidate = bind(found, limit=ctx.config.package.manifest_limit)
+    candidate = bind(found, limit=ctx.config.package.manifest_limit, deadline=ctx.deadline)
     if candidate is None:
         return None, refused("manifest", "unknown")
     proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot(), **floor)
@@ -396,6 +408,10 @@ def _age_class(
             return None
         floor = engine.trim_floor if found.root in active else None
         candidate, proof = _bound_proof(engine, ctx, found, min_age=floor)
+        if _cut_short(ctx, proof):
+            _flush(report, kept)
+            _deferred(ctx, report, len(found_all) - position)
+            return None
         if proof.proved:
             proved.append(candidate)
         else:
@@ -460,12 +476,14 @@ def _budget(
     total = walk.bytes
     chosen: list[tuple[Candidate, int]] = []
     for found, size in walk.counted:
-        if total <= klass.max_bytes:
+        if total <= klass.max_bytes or ctx.expired():
             break
         path = str(found.path)
         if path not in kept or (kept[path].stage, kept[path].reason) not in BUDGET_EVICTABLE:
             continue
         candidate, proof = _bound_proof(engine, ctx, found, min_age=klass.budget_min_age_seconds)
+        if _cut_short(ctx, proof):
+            break
         if not proof.proved:
             kept[path] = proof
             continue

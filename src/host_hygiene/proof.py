@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -129,7 +130,15 @@ class Candidate:
         )
 
 
-def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candidate | None:
+def past(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def bind(
+    candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT, deadline: float | None = None
+) -> Candidate | None:
+    """*candidate* with its identity and the manifest of every entry in its tree, or None when
+    the tree cannot be read in full, holds more than *limit* entries or *deadline* passes."""
     try:
         info = os.lstat(candidate.path)
         own = path_identity(candidate.path)
@@ -140,6 +149,8 @@ def bind(candidate: Candidate, *, limit: int = DEFAULT_MANIFEST_LIMIT) -> Candid
     if real_dir(info):
         stack = [str(candidate.path)]
         while stack:
+            if past(deadline):
+                return None
             try:
                 entries = list(os.scandir(stack.pop()))
             except OSError:
@@ -606,10 +617,12 @@ def resident(path: Path) -> Residency:
     return residents(path).state
 
 
-def tree_files(path: Path, limit: int) -> list[Path] | None:
+def tree_files(path: Path, limit: int, deadline: float | None = None) -> list[Path] | None:
     found: list[Path] = []
     stack = [Path(path)]
     while stack:
+        if past(deadline):
+            return None
         current = stack.pop()
         try:
             entries = list(os.scandir(current))
@@ -630,10 +643,12 @@ def tree_files(path: Path, limit: int) -> list[Path] | None:
     return found
 
 
-def tree_entries(path: Path, limit: int) -> list[Path] | None:
+def tree_entries(path: Path, limit: int, deadline: float | None = None) -> list[Path] | None:
     found: list[Path] = []
     stack = [Path(path)]
     while stack:
+        if past(deadline):
+            return None
         current = stack.pop()
         try:
             entries = list(os.scandir(current))
@@ -653,20 +668,20 @@ def tree_entries(path: Path, limit: int) -> list[Path] | None:
     return found
 
 
-def _candidate_files(path: Path, limit: int) -> list[Path] | None:
+def _candidate_files(path: Path, limit: int, deadline: float | None = None) -> list[Path] | None:
     try:
         info = os.lstat(path)
     except OSError:
         return None
     if real_dir(info):
-        return tree_files(path, limit)
+        return tree_files(path, limit, deadline)
     if stat.S_ISREG(info.st_mode) and not is_reparse(info):
         return [Path(path)]
     return None
 
 
-def flock_state(path: Path) -> FlockState:
-    files = _candidate_files(path, FLOCK_FILE_LIMIT)
+def flock_state(path: Path, deadline: float | None = None) -> FlockState:
+    files = _candidate_files(path, FLOCK_FILE_LIMIT, deadline)
     if files is None:
         return "unknown"
     if sys.platform == "win32":
@@ -674,6 +689,8 @@ def flock_state(path: Path) -> FlockState:
     import fcntl
 
     for file in files:
+        if past(deadline):
+            return "unknown"
         try:
             descriptor = os.open(file, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:

@@ -185,8 +185,9 @@ Class kinds:
   record that cannot be read as `owner/nested-unproven`, and a walk that reads more than
   `nested_scan_max_entries` entries, meets an unreadable directory or finds a directory below
   the depth limit as `owner/nested-unscanned`; each names the path. Since 0.2.4 the
-  nested-owner proof fails closed on an unreadable owner record and stops at the pass
-  deadline, both as `owner/nested-unscanned` (#26). The proof runs again on
+  nested-owner proof fails closed on an unreadable owner record as `owner/nested-unscanned`
+  (#26); since 0.2.5 a nested walk the pass deadline stops leaves the root deferred, see The
+  pass deadline. The proof runs again on
   the quarantined tree before removal. With no `delete_veto` a dead chain goes in one pass.
   When a `delete_veto` command keeps a root while it sees deeper owner records, a dead chain
   clears one level per pass, deepest first, so a chain d levels deep is gone within d + 1
@@ -351,6 +352,19 @@ fires it.
 
 A pass started by pressure skips `pre_run`, so it is never held.
 
+### The pass deadline
+
+Every pass has a deadline, `time_budget_seconds` after it starts (or the event deadline below,
+when that is earlier). Since 0.2.5 each walk a path class runs stops when the deadline passes:
+the candidate scan (the nested owner-root scan included), the manifest bound at proof time,
+the newest-mtime walk of an age proof, the flock walk, the nested-owner walk and the
+quarantine purge walk. A candidate whose proof is refused once the deadline has passed is
+deferred, not kept: it is not counted under `refused`, the class is `deferred`, and the next
+pass proves it again. A re-proof inside a delete that the deadline stops
+reads `flock/unknown`, so the candidate is moved back and kept. Before 0.2.5 a walk ran to
+its entry bound however long that took; on a Linux host under heavy I/O one nested owner-root
+scan took 106 s and one manifest walk 239 s, and the pass overran its 240 s budget by 108 s.
+
 ### Event deadlines
 
 A pass that an event drain runs because its `on` lists the event, or that `run_deferred`
@@ -358,8 +372,8 @@ resumes, has one deadline: the earlier of the drain's remaining `event_budget_se
 pass's own `time_budget_seconds`. The subprocesses such a pass starts are capped: a `command`
 or `tool-command` class, `pre_run`, `delete_veto` and `signal_broker` each get the smaller of
 their own timeout and the time left before that deadline, and are not started when no time is
-left. Path-class work (proofs, moves and removals) is not capped: a path class checks the
-deadline between candidates and stops there. The grace wait for an exiting owner is not capped
+left. Path-class walks stop at that deadline as on every pass, see The pass deadline; a move
+or removal already started runs to completion. The grace wait for an exiting owner is not capped
 either; it is added to the budget.
 
 Whenever that deadline, and not a command's own timeout, stops or prevents work, the pass
@@ -435,8 +449,8 @@ whose roots include that root, or 60 seconds when none does, and the walk reads 
 largest `nested_scan_max_entries` of those classes, or 200000. A record that is alive, unknown
 or dead within its grace keeps the leftover as `owner/nested-owner`. A record that cannot be
 read keeps it as `owner/nested-unproven`. A walk that reaches its entry bound, meets a
-directory it cannot list or a record whose presence it cannot read, or runs into the pass
-deadline keeps it as `owner/nested-unscanned`. Each pass report counts these under the
+directory it cannot list or a record whose presence it cannot read keeps it as
+`owner/nested-unscanned`; one the pass deadline stops leaves it deferred (since 0.2.5). Each pass report counts these under the
 `quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
 --json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
 as before, and one whose owner is proved dead clears on the first pass after its grace, once

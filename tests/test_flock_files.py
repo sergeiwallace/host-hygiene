@@ -147,8 +147,8 @@ def test_given_a_file_candidate_swapped_for_a_directory_before_the_open_then_it_
     _age(old)
     real_candidate_files = proof._candidate_files
 
-    def swap_after_the_type_check(path, limit):
-        found = real_candidate_files(path, limit)
+    def swap_after_the_type_check(path, limit, deadline=None):
+        found = real_candidate_files(path, limit, deadline)
         if os.fspath(path) == os.fspath(old) and old.is_file():
             old.unlink()
             old.mkdir()
