@@ -16,6 +16,8 @@ from host_hygiene import delete, history, measure, policy, process, state
 from host_hygiene import proof as _proof
 from host_hygiene.classes import (
     DEAD_SINCE_KEEP_SECONDS,
+    EVENT_DEADLINE,
+    PASS_DEADLINE,
     AgeResidueClass,
     ClassReport,
     DeadSince,
@@ -580,7 +582,9 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     return report, resume
 
 
-def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str, str]:
+def _pre_run(
+    config: Config, trigger: str, deadline: float | None, event_bound: bool
+) -> tuple[str, str]:
     if not config.package.pre_run or trigger == "pressure":
         return "", ""
     budget = process.bounded_timeout(PRE_RUN_TIMEOUT_SECONDS, deadline)
@@ -588,7 +592,7 @@ def _pre_run(config: Config, trigger: str, deadline: float | None) -> tuple[str,
         return "deferred", "pre-run-not-started"
     result = process.run_command(config.package.pre_run, timeout=budget[0])
     if budget[1] and result.reason == "timeout":
-        return "deferred", "pre-run-event-deadline"
+        return "deferred", f"pre-run-{EVENT_DEADLINE if event_bound else PASS_DEADLINE}"
     if result.returncode == 0:
         return "", ""
     if result.returncode == HELD_EXIT:
@@ -729,7 +733,7 @@ def _notify_over_budget(config: Config, ctx: RunContext, result: PassResult) -> 
         return
     budget = process.bounded_timeout(NOTIFY_TIMEOUT_SECONDS, ctx.command_deadline())
     if budget is None:
-        result.over_budget_notice = {"status": "deferred", "reason": "event-deadline"}
+        result.over_budget_notice = {"status": "deferred", "reason": ctx.cut_reason}
         return
     payload = {"pass": result.pass_name, "over_budget": found}
     sent = process.run_command(argv, timeout=budget[0], stdin_text=json.dumps(payload))
@@ -761,15 +765,16 @@ def _locked_pass(
     visibility: Visibility | None,
     deadline: float,
     event_bound: bool,
+    budget: float,
 ) -> PassResult:
-    event_deadline = deadline if event_bound else None
-    outcome, reason = _pre_run(config, result.trigger, event_deadline)
+    commands = deadline if event_bound else budget
+    outcome, reason = _pre_run(config, result.trigger, commands, event_bound)
     if outcome == "failing":
         result.outcome, result.reason = outcome, reason
         return record(config, result)
     if outcome == "deferred":
         result.outcome, result.reason = "partial-deferred", reason
-        result.event_deadline = True
+        result.event_deadline = event_bound
         return record(config, result)
     now = time.time()
     measured = _measure(config, now)
@@ -792,6 +797,7 @@ def _locked_pass(
         measured.readings,
         deadline,
         event_bound=event_bound,
+        budget_deadline=budget,
     )
     _classes(config, pass_name, ctx, result)
     _purge_quarantine(config, pass_name, ctx, result)
@@ -824,7 +830,7 @@ def run_pass(
         if not held:
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
-        _locked_pass(config, pass_name, result, visibility, deadline, event_bound)
+        _locked_pass(config, pass_name, result, visibility, deadline, event_bound, budget)
     if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 

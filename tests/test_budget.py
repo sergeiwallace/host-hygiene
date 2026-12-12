@@ -17,21 +17,30 @@ def _exe() -> str:
 
 
 def _counting(setup, name: str, sleep: float = 0.0) -> str:
+    """A command that logs each start and each finish, and sleeps on its first run only, so
+    the budget cuts that run and the next pass, which resumes there, lets it finish."""
     log = (setup.tmp_path / f"{name}.log").as_posix()
     return setup.script(
         f"{name}.py",
         f"""
-        import json, time
-        time.sleep({sleep})
+        import json, os, time
+        first = not os.path.exists("{log}")
+        open("{log}", "a").write("started\\n")
+        if first:
+            time.sleep({sleep})
         open("{log}", "a").write("ran\\n")
         print(json.dumps({{"reclaimed": 0, "bytes_freed": 0, "refused": 0, "errors": []}}))
         """,
     )
 
 
-def _runs(setup, name: str) -> int:
+def _lines(setup, name: str, word: str) -> int:
     log = setup.tmp_path / f"{name}.log"
-    return len(log.read_text().splitlines()) if log.exists() else 0
+    return log.read_text().splitlines().count(word) if log.exists() else 0
+
+
+def _runs(setup, name: str) -> int:
+    return _lines(setup, name, "ran")
 
 
 def _budget_pass(setup) -> None:
@@ -66,7 +75,10 @@ def test_given_a_tiny_budget_when_it_runs_out_then_the_rest_is_deferred_and_resu
     first = run_pass(config, "fast")
 
     assert first.outcome == "partial-deferred"
-    assert [c["status"] for c in first.classes] == ["completed", "deferred"]
+    assert [(c["status"], c.get("reason", "")) for c in first.classes] == [
+        ("deferred", "pass-deadline"),
+        ("deferred", ""),
+    ]
     assert _runs(setup, "later") == 0
     assert cursor_path(config, "fast").exists()
 
@@ -86,7 +98,7 @@ def test_given_a_corrupt_cursor_when_the_pass_runs_then_it_restarts_and_records_
     result = run_pass(config, "fast")
 
     assert result.reason.startswith("cursor-unreadable")
-    assert _runs(setup, "slow") == 1
+    assert _lines(setup, "slow", "started") == 1
     assert cursor.read_text() == "{broken"
 
 

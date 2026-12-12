@@ -394,7 +394,13 @@ path. A `delete_veto` call that is not started or does not answer keeps its whol
 `pre_run` that fails for any other reason fails the pass before any class runs.
 
 A scheduled `run --pass`, and a pass the hook backend runs because it is overdue (`hook-due`),
-give each command its own configured timeout. `event install` runs only the passes whose `on`
+give each command the smaller of its own configured timeout and the time left in the pass's
+own `time_budget_seconds` (since 0.2.5; before, a command there ran to its own timeout, so a
+pass could end a whole command timeout past its budget). A command, `pre_run`, `delete_veto`,
+`signal_broker` or `over_budget_notify` call that budget cuts short is handled as an event cut
+above, with reason `pass-deadline` (`pre-run-pass-deadline` for `pre_run`) and
+`event_deadline: false`, so `status` counts the record as it counts any other deferred pass.
+A `hook-due` pass keeps the event deadline for its path-class work. `event install` runs only the passes whose `on`
 lists `install`, never a `hook-due` pass or a deferred one, so the installer's call stays
 within the event budget on every backend; the next event runs whatever is overdue.
 

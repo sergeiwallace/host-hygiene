@@ -46,6 +46,7 @@ OWNER_KINDS = ("owner-root", "owner-process")
 AGE_ENTRY_LIMIT = 10000
 DETAIL_LIMIT = 25
 EVENT_DEADLINE = "event-deadline"
+PASS_DEADLINE = "pass-deadline"
 LARGEST_LIMIT = 5
 
 
@@ -136,12 +137,19 @@ class RunContext:
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
     event_bound: bool = False
+    budget_deadline: float | None = None
 
     def expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
 
     def command_deadline(self) -> float | None:
-        return self.deadline if self.event_bound else None
+        """The cap on a subprocess: the event deadline for an event-bound pass, else the
+        pass's own time budget, so an overdue pass a hook runs may outlive the event."""
+        return self.deadline if self.event_bound else self.budget_deadline
+
+    @property
+    def cut_reason(self) -> str:
+        return EVENT_DEADLINE if self.event_bound else PASS_DEADLINE
 
     def command_timeout(self, configured: float) -> tuple[float, bool] | None:
         return process.bounded_timeout(configured, self.command_deadline())
@@ -1176,11 +1184,11 @@ class ToolCommandClass:
             return report
         budget = ctx.command_timeout(self.klass.timeout_seconds)
         if budget is None:
-            return _cut(report)
+            return _cut(report, ctx)
         result = process.run_command(argv, timeout=budget[0])
         report.command.update({"exit": result.returncode, "reason": result.reason})
         if budget[1] and result.reason == "timeout":
-            return _cut(report)
+            return _cut(report, ctx)
         if result.returncode != 0:
             report.status = "failing"
             report.reason = result.reason or f"exit-{result.returncode}"
@@ -1194,9 +1202,9 @@ def _busy(klass: ClassConfig, stderr: str) -> bool:
     return any(re.search(pattern, stderr) for pattern in klass.busy_output)
 
 
-def _cut(report: ClassReport) -> ClassReport:
+def _cut(report: ClassReport, ctx: RunContext) -> ClassReport:
     report.status = "deferred"
-    report.reason = EVENT_DEADLINE
+    report.reason = ctx.cut_reason
     return report
 
 
@@ -1216,11 +1224,11 @@ class CommandClass:
         report.command = {"argv": argv}
         budget = ctx.command_timeout(self.klass.timeout_seconds)
         if budget is None:
-            return _cut(report)
+            return _cut(report, ctx)
         result = process.run_command(argv, timeout=budget[0])
         report.command.update({"exit": result.returncode, "reason": result.reason})
         if budget[1] and result.reason == "timeout":
-            return _cut(report)
+            return _cut(report, ctx)
         parsed: Any = None
         if result.returncode == 0:
             try:
