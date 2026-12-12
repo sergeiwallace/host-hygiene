@@ -681,6 +681,7 @@ residency_unreadable_allow = [
   { exe = "/usr/libexec/lsd" },
   { name = "sshd", root_parent = "sshd" },
   { name = "(sd-pam)", parent_exe = "/usr/lib/systemd/systemd", started_within_seconds = 2 },
+  { systemd_user_unit = "airflow-scheduler.service" },
 ]
 ```
 
@@ -705,13 +706,23 @@ residency_unreadable_allow = [
   tells it apart. `config check` accepts a window from 0 to 10 seconds and an absolute
   `parent_exe`; measure the gap on the host and keep the window small.
 
+- `systemd_user_unit` matches a process whose cgroup v2 line (`0::<path>`) lies inside
+  `/user.slice/user-<uid>.slice/user@<uid>.service/`, where `<uid>` is the uid the pass runs
+  as, and names exactly that unit as a whole path component. It covers a long-lived service the
+  user's own systemd manager runs and whose processes hide their files on purpose: Airflow 3's
+  workers call `prctl(PR_SET_DUMPABLE, 0)`, so their executable and open files are unreadable,
+  while `/proc/<pid>/cgroup` stays readable. No process outside the unit matches by accident,
+  but a same-user process can move itself into the unit's cgroup on purpose, and every process
+  of the unit is then ignored for every root. A process with no readable cgroup v2 line never
+  matches. The value must end in `.service`.
+
 A bare name, a `name` alone, or any other key fails `config check`. Each OS has its own rule:
 
-- Linux: all three forms. `exe` and `parent_exe` need a root-owned file the user cannot write.
-- macOS: all three forms. `exe` and `parent_exe` also need the SIP `restricted` flag on the file.
+- Linux: all four forms. `exe` and `parent_exe` need a root-owned file the user cannot write.
+- macOS: the first three forms; `systemd_user_unit` fails `config check`. `exe` and `parent_exe` also need the SIP `restricted` flag on the file.
 - Windows: only `exe`. The file must be owned by SYSTEM, Administrators or TrustedInstaller,
   `AccessCheck` must deny the user write access, and the opened handle's final path must equal
-  the entry. `name`/`root_parent` and `name`/`parent_exe` fail `config check`. The template
+  the entry. `name`/`root_parent`, `name`/`parent_exe` and `systemd_user_unit` fail `config check`. The template
   has no Windows example: `svchost.exe`, for one, hosts per-user services and must not be
   listed.
 
