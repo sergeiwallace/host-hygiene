@@ -138,7 +138,7 @@ classes = ["session-scratch"]
 every_seconds = 300
 on = ["session-end", "pressure"]
 time_budget_seconds = 300   # when it runs out the rest is deferred and resumed next run
-yield_to = []               # passes of this config this one skips for while they run
+yield_to = []               # skip this pass while any of these passes runs
 
 [profile.example-host]      # an overlay selected with --profile
 platform = "linux"          # linux | macos | windows
@@ -360,10 +360,12 @@ Every pass has a deadline, `time_budget_seconds` after it starts (or the event d
 when that is earlier). Since 0.2.5 each walk a path class runs stops when the deadline passes:
 the candidate scan (the nested owner-root scan included), the manifest bound at proof time,
 the newest-mtime walk of an age proof, the flock walk, the nested-owner walk and the
-quarantine purge walk. A candidate whose proof is refused once the deadline has passed is
-deferred, not kept: it is not counted under `refused`, the class is `deferred`, and the next
-pass proves it again. A re-proof inside a delete that the deadline stops
-reads `flock/unknown`, so the candidate is moved back and kept. Before 0.2.5 a walk ran to
+quarantine purge walk. Each walk checks the deadline before every entry, and reads a large
+directory listing in pieces so one listing cannot hold it past the deadline. A candidate whose
+proof is refused once the deadline has passed is deferred, not kept: it is not counted under
+`refused`, the class is `deferred`, and the next pass proves it again. A re-proof inside a
+delete that the deadline stops reads `flock/unknown`, so the candidate is moved back and kept.
+Before 0.2.5 a walk ran to
 its entry bound however long that took; on a Linux host under heavy I/O one nested owner-root
 scan took 106 s and one manifest walk 239 s, and the pass overran its 240 s budget by 108 s.
 
@@ -374,9 +376,9 @@ of them holds its lock runs no class: its record is `partial-deferred` with reas
 `yield-to-<pass>`, and every class in it reads `skipped-busy`, as a tool-command class whose
 tool is busy does. Its cursor is unchanged and its next scheduled run tries again. The check
 only takes and drops the other pass's lock, and every pass waits up to a second for its own
-lock, so the check never makes the other pass skip. A fast pass that names a daily pass over
-the same roots so stops walking them twice at once on a host whose disk is already the
-bottleneck. `config check` refuses a name that is not a pass of the config, or the pass itself.
+lock, so the check never makes the other pass skip. A fast pass that yields to a daily pass
+over the same roots no longer walks them while the daily pass does, which matters on a host
+whose disk is already the bottleneck. `config check` refuses a name that is not a pass of the config, or the pass itself.
 
 ### Event deadlines
 
@@ -413,9 +415,10 @@ pass could end a whole command timeout past its budget). A command, `pre_run`, `
 `signal_broker` or `over_budget_notify` call that budget cuts short is handled as an event cut
 above, with reason `pass-deadline` (`pre-run-pass-deadline` for `pre_run`) and
 `event_deadline: false`, so `status` counts the record as it counts any other deferred pass.
-A `hook-due` pass keeps the event deadline for its path-class work. `event install` runs only the passes whose `on`
-lists `install`, never a `hook-due` pass or a deferred one, so the installer's call stays
-within the event budget on every backend; the next event runs whatever is overdue.
+A `hook-due` pass keeps the event deadline for its path-class work. `event install` runs only
+the passes whose `on` lists `install`, never a `hook-due` pass or a deferred one, so the
+installer's call stays within the event budget on every backend; the next event runs whatever
+is overdue.
 
 ## Schedulers
 
@@ -433,8 +436,8 @@ A systemd unit's `TimeoutStartSec` and a task's `ExecutionTimeLimit` are the pas
 above its interval was killed while it still had budget left. The margin covers what a pass
 does after its deadline: the start of the interpreter before the deadline clock starts, the
 entry a walk is reading when the deadline passes, a move or removal already under way, and the
-history record. A timed dry run on a Linux host under heavy I/O ended 0.03 s past its 240 s
-budget. A launchd agent and a crontab line have no stop timeout.
+history record. Two timed dry runs on a Linux host under heavy I/O ended 0.03 s and 2.3 s past
+a 240 s budget, and the slower one's process ran 256.6 s from start to exit. A launchd agent and a crontab line have no stop timeout.
 
 Each native unit schedules its first run relative to its own activation, never to boot
 (changed in 0.2.0): a systemd timer fires `OnActiveSec=2min` after the timer starts and then
@@ -478,9 +481,9 @@ largest `nested_scan_max_entries` of those classes, or 200000. A record that is 
 or dead within its grace keeps the leftover as `owner/nested-owner`. A record that cannot be
 read keeps it as `owner/nested-unproven`. A walk that reaches its entry bound, meets a
 directory it cannot list or a record whose presence it cannot read keeps it as
-`owner/nested-unscanned`; one the pass deadline stops leaves it deferred (since 0.2.5). Each pass report counts these under the
-`quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
---json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
+`owner/nested-unscanned`; one the pass deadline stops leaves it deferred (since 0.2.5). Each
+pass report counts these under the `quarantine-purge` class's `refused` and names the
+directory in the entry's `detail`; `status --json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
 as before, and one whose owner is proved dead clears on the first pass after its grace, once
 the other proofs hold (on Windows, see the `MAX_PATH` limit under Platform notes).
 
