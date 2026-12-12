@@ -1,12 +1,28 @@
-"""An owner-root class with `nested = true` reaps dead owner roots inside a live owner root."""
+"""An owner-root class with `nested_depth` reaps dead owner roots below its top-level roots."""
 
 from __future__ import annotations
 
+import os
+import sys
+
+import pytest
 from conftest import OWNER_ROOT_PASS, cli_json, run_cli
 
 from host_hygiene import owner, pytest_plugin
 
-NESTED_PASS = OWNER_ROOT_PASS.replace("grace_seconds = 0", "grace_seconds = 0\nnested = true")
+
+def _nested(depth: int, extra: str = "") -> str:
+    return OWNER_ROOT_PASS.replace(
+        "grace_seconds = 0", f"grace_seconds = 0\nnested_depth = {depth}\n{extra}"
+    )
+
+
+NESTED_PASS = _nested(1)
+DEEP_PASS = _nested(2)
+
+
+def _exe() -> str:
+    return sys.executable.replace(os.sep, "/")
 
 
 def _session_with_nested_roots(setup, children):
@@ -24,13 +40,44 @@ def _session_with_nested_roots(setup, children):
     return parent, dead, live
 
 
+def _deep_tree(setup, children, *, top_alive: bool = False, deep_alive: bool = False):
+    session = children.start()
+    top = owner.create_root(setup.root, label="session", pid=session.pid, producer="test")
+    work = top / "work"
+    work.mkdir()
+    leg = children.start()
+    deep = owner.create_root(work, label="cx", pid=leg.pid, producer="host-hygiene-cli")
+    (deep / "leg.log").write_text("left by a killed leg")
+    if not deep_alive:
+        children.stop(leg)
+    if not top_alive:
+        children.stop(session)
+    return top, deep
+
+
+def _deeper_records_veto(setup) -> str:
+    script = setup.script(
+        "veto.py",
+        f"""
+        import os, sys
+        for line in sys.stdin:
+            path = line.strip()
+            for here, dirs, files in os.walk(path):
+                if here != path and "{owner.OWNER_FILE}" in files:
+                    print(path)
+                    break
+        """,
+    )
+    return f'delete_veto = ["{_exe()}", "{script}"]'
+
+
 def _run(capsys, setup, *extra: str) -> dict:
     code, value = cli_json(capsys, "run", "--pass", "fast", *extra, "--config", str(setup.file))
     assert code == 0
     return value["classes"][0]
 
 
-def test_given_nested_true_when_a_pass_runs_then_only_the_dead_nested_root_is_reaped(
+def test_given_nested_depth_one_when_a_pass_runs_then_only_the_dead_nested_root_is_reaped(
     setup, children, capsys
 ):
     setup.write(NESTED_PASS)
@@ -45,7 +92,7 @@ def test_given_nested_true_when_a_pass_runs_then_only_the_dead_nested_root_is_re
     assert report["refused"] == {"owner/alive": 2}
 
 
-def test_given_nested_true_when_the_cli_dry_run_runs_then_it_plans_only_the_dead_nested_root(
+def test_given_nested_depth_one_when_the_cli_dry_run_runs_then_it_plans_only_the_dead_nested_root(
     setup, children, capsys
 ):
     setup.write(NESTED_PASS)
@@ -57,10 +104,11 @@ def test_given_nested_true_when_the_cli_dry_run_runs_then_it_plans_only_the_dead
     assert dead.exists() and live.exists() and parent.exists()
 
 
-def test_given_no_nested_key_when_a_pass_runs_then_nested_roots_are_not_candidates(
-    setup, children, capsys
+@pytest.mark.parametrize("depth_line", ["", "nested_depth = 0"], ids=["no-key", "zero"])
+def test_given_no_nested_depth_when_a_pass_runs_then_nested_roots_are_not_candidates(
+    setup, children, capsys, depth_line
 ):
-    setup.write(OWNER_ROOT_PASS)
+    setup.write(OWNER_ROOT_PASS.replace("grace_seconds = 0", f"grace_seconds = 0\n{depth_line}"))
     parent, dead, live = _session_with_nested_roots(setup, children)
 
     report = _run(capsys, setup)
@@ -101,10 +149,155 @@ def test_given_an_exit_event_naming_a_nested_owner_then_it_reaps_that_root(setup
     assert parent.exists()
 
 
-def test_given_a_non_boolean_nested_key_then_config_check_refuses_it(setup, capsys):
-    setup.write(NESTED_PASS.replace("nested = true", 'nested = "yes"'))
+def test_given_a_dead_root_two_levels_deep_when_a_veto_sees_it_then_it_goes_first_and_the_top_next(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS, package=_deeper_records_veto(setup))
+    top, deep = _deep_tree(setup, children)
+
+    first = _run(capsys, setup)
+
+    assert not deep.exists()
+    assert top.exists()
+    assert first["reclaimed"] == 1
+    assert first["refused"] == {"veto/kept-by-veto": 1}
+
+    second = _run(capsys, setup)
+
+    assert not top.exists()
+    assert second["reclaimed"] == 1
+
+
+def test_given_a_dead_root_two_levels_deep_and_no_veto_when_a_pass_runs_then_both_go(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS)
+    top, deep = _deep_tree(setup, children)
+
+    report = _run(capsys, setup)
+
+    assert not top.exists() and not deep.exists()
+    assert report["status"] == "completed"
+    assert report["reclaimed"] == 1
+
+
+def test_given_a_live_owner_two_levels_below_a_dead_root_when_a_pass_runs_then_both_are_kept(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS)
+    top, deep = _deep_tree(setup, children, deep_alive=True)
+
+    report = _run(capsys, setup)
+
+    assert top.exists() and deep.exists()
+    assert report["reclaimed"] == 0
+    assert report["refused"] == {"owner/nested-owner": 1, "owner/alive": 1}
+    kept = {item["target"]: item for item in report["details"]}
+    assert kept[str(top)]["detail"] == str(deep)
+
+
+def test_given_an_unreadable_record_below_a_dead_root_when_a_pass_runs_then_it_is_kept_unproven(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS)
+    top, deep = _deep_tree(setup, children)
+    broken = top / "work" / "broken"
+    broken.mkdir()
+    (broken / owner.OWNER_FILE).write_text("not a record")
+
+    report = _run(capsys, setup)
+
+    assert top.exists() and broken.exists()
+    assert not deep.exists()
+    assert report["refused"] == {"owner/nested-unproven": 1, "owner/missing-record": 1}
+
+
+def test_given_a_tree_past_the_entry_bound_when_a_pass_runs_then_the_dead_root_is_kept_unscanned(
+    setup, children, capsys
+):
+    setup.write(_nested(2, "nested_scan_max_entries = 2"))
+    top, _ = _deep_tree(setup, children)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (top / name).write_text(name)
+
+    report = _run(capsys, setup)
+
+    assert top.exists()
+    assert report["refused"]["owner/nested-unscanned"] == 1
+
+
+def test_given_a_directory_below_the_depth_limit_when_a_pass_runs_then_the_root_is_kept_unscanned(
+    setup, children, capsys
+):
+    setup.write(NESTED_PASS)
+    top, deep = _deep_tree(setup, children)
+
+    report = _run(capsys, setup)
+
+    assert top.exists() and deep.exists()
+    assert report["refused"] == {"owner/nested-unscanned": 1}
+
+
+def test_given_an_owner_record_added_after_the_proof_when_reclaimed_then_the_reproof_keeps_it(
+    setup, children, capsys
+):
+    session = children.start()
+    top = owner.create_root(setup.root, label="session", pid=session.pid, producer="test")
+    children.stop(session)
+    script = setup.script(
+        "veto.py",
+        f"""
+        import os, sys
+        for line in sys.stdin:
+            late = os.path.join(line.strip(), "late")
+            os.mkdir(late)
+            open(os.path.join(late, "{owner.OWNER_FILE}"), "w").write("not a record")
+        """,
+    )
+    setup.write(DEEP_PASS, package=f'delete_veto = ["{_exe()}", "{script}"]')
+
+    report = _run(capsys, setup)
+
+    assert (top / "late" / owner.OWNER_FILE).exists()
+    assert report["reclaimed"] == 0
+    assert report["refused"] == {"owner/nested-unproven": 1}
+
+
+def test_given_an_exit_event_naming_a_deep_dead_owner_then_it_reaps_that_root(
+    setup, children, capsys
+):
+    setup.write(DEEP_PASS.replace("grace_seconds = 0", "grace_seconds = 1"))
+    top, deep = _deep_tree(setup, children, top_alive=True, deep_alive=True)
+    leg_pid = owner.read_record(deep).pid
+    children.stop(next(child for child in children.started if child.pid == leg_pid))
+
+    code, value = cli_json(
+        capsys, "event", "session-end", "--pid", str(leg_pid), "--config", str(setup.file)
+    )
+
+    assert code == 0
+    assert value["passes"][0]["outcome"] == "completed"
+    assert not deep.exists()
+    assert top.exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("nested = true", "nested is replaced by nested_depth"),
+        ("nested_depth = true", "nested_depth must be an integer of 0 or more"),
+        ("nested_depth = -1", "nested_depth must be an integer of 0 or more"),
+        ("nested_depth = 1.5", "nested_depth must be an integer of 0 or more"),
+        ('nested_depth = "2"', "nested_depth must be an integer of 0 or more"),
+        ("nested_scan_max_entries = 0", "nested_scan_max_entries must be a positive integer"),
+        ("nested_scan_max_entries = -5", "nested_scan_max_entries must be a positive integer"),
+        ("nested_scan_max_entries = true", "nested_scan_max_entries must be a positive integer"),
+    ],
+)
+def test_given_an_invalid_nesting_key_then_config_check_refuses_it(setup, capsys, line, message):
+    setup.write(OWNER_ROOT_PASS.replace("grace_seconds = 0", f"grace_seconds = 0\n{line}"))
 
     code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
 
     assert code == 2
-    assert "nested must be true or false" in err
+    assert message in err

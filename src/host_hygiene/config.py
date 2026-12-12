@@ -40,6 +40,7 @@ DEFAULT_QUARANTINE_GRACE_SECONDS = 86400.0
 DEFAULT_EVENT_BUDGET_SECONDS = 120.0
 TERM_MARGIN_SECONDS = 30.0
 DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
+DEFAULT_NESTED_SCAN_MAX_ENTRIES = 200000
 DEFAULT_MIN_AGE_SECONDS = 21600
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -79,7 +80,8 @@ CLASS_KEYS = {
         "apply",
         "roots",
         "grace_seconds",
-        "nested",
+        "nested_depth",
+        "nested_scan_max_entries",
         "live_budget_bytes",
         "live_budget_scan_seconds",
     },
@@ -116,6 +118,7 @@ PROFILE_KEYS = {
     "pass",
 }
 PROOF_KEYS = {"kind", "require"}
+REPLACED_KEYS = {"nested": "; nested is replaced by nested_depth, an integer of 0 or more"}
 
 
 class ConfigError(ValueError):
@@ -172,7 +175,8 @@ class ClassConfig:
     apply: bool | None = None
     roots: tuple[str, ...] = ()
     grace_seconds: float = 60.0
-    nested: bool = False
+    nested_depth: int = 0
+    nested_scan_max_entries: int = DEFAULT_NESTED_SCAN_MAX_ENTRIES
     live_budget_bytes: int | None = None
     live_budget_scan_seconds: float = DEFAULT_LIVE_BUDGET_SCAN_SECONDS
     term_seconds: float = 10.0
@@ -338,7 +342,8 @@ class _Checker:
             self.add(f"{where} must be a table")
             return {}
         for key in sorted(set(table) - allowed):
-            self.add(f"{where}: unknown key {key!r}")
+            hint = REPLACED_KEYS.get(key, "")
+            self.add(f"{where}: unknown key {key!r}{hint}")
         return table
 
     def tables(self, value: object, where: str) -> list[dict[str, Any]]:
@@ -589,11 +594,16 @@ def _class(
     if kind in ("owner-root", "owner-process"):
         values["grace_seconds"] = _seconds(check, raw, "grace_seconds", 60.0, where, zero=True)
     if kind == "owner-root":
-        nested = raw.get("nested", False)
-        if not isinstance(nested, bool):
-            check.add(f"{where}: nested must be true or false")
-            nested = False
-        values["nested"] = nested
+        depth = raw.get("nested_depth", 0)
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+            check.add(f"{where}: nested_depth must be an integer of 0 or more")
+            depth = 0
+        values["nested_depth"] = depth
+        bound = raw.get("nested_scan_max_entries", DEFAULT_NESTED_SCAN_MAX_ENTRIES)
+        if isinstance(bound, bool) or not isinstance(bound, int) or bound <= 0:
+            check.add(f"{where}: nested_scan_max_entries must be a positive integer")
+            bound = DEFAULT_NESTED_SCAN_MAX_ENTRIES
+        values["nested_scan_max_entries"] = bound
         budget = raw.get("live_budget_bytes")
         if budget is not None and (
             isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0

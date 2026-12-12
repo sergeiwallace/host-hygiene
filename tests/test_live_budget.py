@@ -37,7 +37,7 @@ def _config(setup, *, budget: int | None = MIB, scan: str = "", profile: str = "
         kind = "owner-root"
         roots = ["tmp"]
         grace_seconds = 0
-        nested = true
+        nested_depth = 1
         {budget_line}
         {scan}
 
