@@ -95,12 +95,21 @@ PRESSURE_KEYS = {
     "exit_margin_pct",
     "time_to_full_minutes",
 }
-PASS_KEYS = {"name", "classes", "every_seconds", "on", "time_budget_seconds", "yield_to"}
+PASS_KEYS = {
+    "name",
+    "classes",
+    "every_seconds",
+    "on",
+    "time_budget_seconds",
+    "yield_to",
+    "start_when_fresh",
+}
 CLASS_KEYS = {
     "owner-root": {
         "name",
         "kind",
         "apply",
+        "yields",
         "roots",
         "grace_seconds",
         "nested_depth",
@@ -109,11 +118,20 @@ CLASS_KEYS = {
         "live_budget_bytes",
         "live_budget_scan_seconds",
     },
-    "owner-process": {"name", "kind", "apply", "roots", "grace_seconds", "term_seconds"},
+    "owner-process": {
+        "name",
+        "kind",
+        "apply",
+        "yields",
+        "roots",
+        "grace_seconds",
+        "term_seconds",
+    },
     "age-residue": {
         "name",
         "kind",
         "apply",
+        "yields",
         "roots",
         "match",
         "exclude",
@@ -128,13 +146,14 @@ CLASS_KEYS = {
         "name",
         "kind",
         "apply",
+        "yields",
         "run",
         "timeout_seconds",
         "volume",
         "busy_output",
         "target",
     },
-    "command": {"name", "kind", "apply", "run", "timeout_seconds"},
+    "command": {"name", "kind", "apply", "yields", "run", "timeout_seconds"},
 }
 PROFILE_KEYS = {
     "platform",
@@ -243,6 +262,14 @@ class ClassConfig:
     volume: str | None = None
     busy_output: tuple[str, ...] = ()
     target: str = "act"
+    yields: bool | None = None
+
+    @property
+    def yielding(self) -> bool:
+        """Whether this class is skipped while a pass named in its pass's yield_to runs. An
+        owner-root class runs by default, so a dead owner's root is not left for the pass it
+        yields to; every other kind yields by default."""
+        return self.kind != "owner-root" if self.yields is None else self.yields
 
 
 @dataclass(frozen=True)
@@ -253,6 +280,7 @@ class PassConfig:
     on: tuple[str, ...]
     time_budget_seconds: float = 300.0
     yield_to: tuple[str, ...] = ()
+    start_when_fresh: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -297,7 +325,12 @@ class Config:
             "pressure": dataclasses.asdict(self.pressure),
             "memory": None if self.memory is None else dataclasses.asdict(self.memory),
             "classes": {
-                name: {"kind": item.kind, "apply": self.class_apply(item), **_tuning(item)}
+                name: {
+                    "kind": item.kind,
+                    "apply": self.class_apply(item),
+                    "yields": item.yielding,
+                    **_tuning(item),
+                }
                 for name, item in self.classes.items()
             },
             "passes": {
@@ -306,6 +339,7 @@ class Config:
                     "every_seconds": item.every_seconds,
                     "on": list(item.on),
                     "yield_to": list(item.yield_to),
+                    "start_when_fresh": item.start_when_fresh,
                 }
                 for name, item in self.passes.items()
             },
@@ -711,7 +745,11 @@ def _class(
     if apply is not None and not isinstance(apply, bool):
         check.add(f"{where}: apply must be true or false")
         apply = None
-    values: dict[str, Any] = {"name": name, "kind": kind, "apply": apply}
+    yields = raw.get("yields")
+    if yields is not None and not isinstance(yields, bool):
+        check.add(f"{where}: yields must be true or false")
+        yields = None
+    values: dict[str, Any] = {"name": name, "kind": kind, "apply": apply, "yields": yields}
     if kind in PATH_KINDS:
         named = raw.get("roots")
         if not _strings(named) or not named:
@@ -872,7 +910,11 @@ def _pass(check: _Checker, raw: dict[str, Any], classes: list[str]) -> PassConfi
     if not _strings(yields):
         check.add(f"{where}: yield_to must list pass names")
         yields = []
-    return PassConfig(name, tuple(expanded), every, tuple(events), budget, tuple(yields))
+    fresh = raw.get("start_when_fresh")
+    if fresh is not None and not isinstance(fresh, bool):
+        check.add(f"{where}: start_when_fresh must be true or false")
+        fresh = None
+    return PassConfig(name, tuple(expanded), every, tuple(events), budget, tuple(yields), fresh)
 
 
 def parse(document: dict[str, Any], *, source: Path | None, profile: str | None) -> Config:
@@ -928,6 +970,13 @@ def parse(document: dict[str, Any], *, source: Path | None, profile: str | None)
         for other in item.yield_to:
             if other == item.name or other not in passes:
                 check.add(f"[[pass]] {item.name!r}: yield_to names unknown pass {other!r}")
+    yielded_to = {other for item in passes.values() for other in item.yield_to}
+    passes = {
+        name: item
+        if item.start_when_fresh is not None
+        else dataclasses.replace(item, start_when_fresh=name not in yielded_to)
+        for name, item in passes.items()
+    }
     evented = {name for item in passes.values() if item.on for name in item.classes}
     terms = [
         classes[name].term_seconds

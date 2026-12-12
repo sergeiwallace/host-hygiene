@@ -110,7 +110,7 @@ def test_given_a_nested_scan_share_when_the_walk_outlasts_it_then_the_later_clas
     assert took < budget
     assert value["outcome"] == "completed"
     assert reports["scratch"]["status"] == "completed"
-    assert reports["scratch"]["refused"] == {"manifest/unknown": 1}
+    assert reports["scratch"]["refused"] == {"manifest/over-limit": 1}
     assert reports["scratch"]["nested_scan"]["status"] == "partial"
     assert reports["scratch"]["nested_scan"]["next"]["top"] == str(top)
     assert reports["later"]["status"] == "completed"

@@ -29,9 +29,11 @@ from host_hygiene.classes import (
 )
 from host_hygiene.config import ClassConfig, Config
 from host_hygiene.proof import (
+    OVER_LIMIT,
     Candidate,
     Outcome,
     ProofResult,
+    Unbound,
     Visibility,
     bind,
     refused,
@@ -47,6 +49,7 @@ HISTORY_WINDOW_SECONDS = 3600
 PURGE_KINDS = ("owner-root", "age-residue")
 NOTIFY_TIMEOUT_SECONDS = 120.0
 MEMORY_EVENT = "memory-pressure"
+OVER_LIMIT_DIR = "over-limit"
 
 
 def history_root(config: Config) -> Path:
@@ -192,6 +195,7 @@ class Cursor:
     class_index: int = 0
     after: str | None = None
     problem: str = ""
+    frozen: bool = False
 
 
 def cursor_path(config: Config, pass_name: str) -> Path:
@@ -226,7 +230,12 @@ def _done_prefix(ordered: list[str], done: set[str], after: str | None) -> str |
 
 
 def _path_class(
-    engine: Any, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
+    engine: Any,
+    ctx: RunContext,
+    report: ClassReport,
+    apply: bool,
+    after: str | None,
+    memory: OverLimitMemory | None = None,
 ) -> str | None:
     found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
     if ctx.expired():
@@ -241,7 +250,7 @@ def _path_class(
         if ctx.expired():
             _deferred(ctx, report, len(found_all) - position)
             return _done_prefix(ordered, done, after)
-        candidate, proof = _bound_proof(engine, ctx, found)
+        candidate, proof = _bound_proof(engine, ctx, found, memory)
         if _cut_short(ctx, proof):
             _deferred(ctx, report, len(found_all) - position)
             return _done_prefix(ordered, done, after)
@@ -334,13 +343,81 @@ def _cut_short(ctx: RunContext, proof: ProofResult) -> bool:
     return not proof.proved and ctx.expired()
 
 
+class OverLimitMemory:
+    """A class's candidates refused only for the size of their tree, kept in
+    ``over-limit/<class>.json`` with the identity and mtime of the candidate and the limit it
+    exceeded. A later pass that reads the same identity, mtime and limit keeps the candidate
+    again without walking it. A changed top-level entry, a changed limit, or a walk that is
+    no longer over the limit drops the record."""
+
+    def __init__(self, config: Config, name: str) -> None:
+        self.config = config
+        self.path = config.package.state_dir / OVER_LIMIT_DIR / f"{name}.json"
+        found = state.read_json(self.path).value
+        self.loaded: dict[str, Any] = found if isinstance(found, dict) else {}
+        self.records = dict(self.loaded)
+        self.seen: set[str] = set()
+
+    def limits(self) -> dict[str, int]:
+        return {"manifest": self.config.package.manifest_limit, "flock": _proof.FLOCK_FILE_LIMIT}
+
+    @staticmethod
+    def key(path: Path | str) -> list[int] | None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return None
+        return [info.st_dev, info.st_ino, info.st_mtime_ns]
+
+    def recall(self, path: str, key: list[int] | None) -> ProofResult | None:
+        self.seen.add(path)
+        record = self.records.get(path)
+        if key is None or not isinstance(record, dict) or record.get("key") != key:
+            return None
+        stage = record.get("stage")
+        if not isinstance(stage, str) or record.get("limit") != self.limits().get(stage):
+            return None
+        return refused(stage, OVER_LIMIT)
+
+    def note(self, path: str, key: list[int] | None, proof: ProofResult) -> None:
+        limit = self.limits().get(proof.stage)
+        if key is not None and proof.reason == OVER_LIMIT and limit is not None:
+            self.records[path] = {"key": key, "stage": proof.stage, "limit": limit}
+        else:
+            self.records.pop(path, None)
+
+    def save(self) -> None:
+        kept = {
+            path: record
+            for path, record in self.records.items()
+            if path in self.seen
+            or (isinstance(record, dict) and self.key(path) == record.get("key"))
+        }
+        if kept != self.loaded:
+            state.write_json(self.path, kept)
+
+
 def _bound_proof(
-    engine: Any, ctx: RunContext, found: Candidate, **floor: float | None
+    engine: Any,
+    ctx: RunContext,
+    found: Candidate,
+    memory: OverLimitMemory | None = None,
+    **floor: float | None,
 ) -> tuple[Candidate | None, ProofResult]:
+    path = str(found.path)
+    key = None if memory is None else memory.key(found.path)
+    remembered = None if memory is None else memory.recall(path, key)
+    if remembered is not None:
+        return None, remembered
     candidate = bind(found, limit=ctx.config.package.manifest_limit, deadline=ctx.deadline)
-    if candidate is None:
-        return None, refused("manifest", "unknown")
+    if isinstance(candidate, Unbound):
+        proof = refused("manifest", candidate.reason)
+        if memory is not None and not ctx.expired():
+            memory.note(path, key, proof)
+        return None, proof
     proof = engine.prove(candidate, ctx, snapshot=ctx.snapshot(), **floor)
+    if memory is not None and not ctx.expired():
+        memory.note(path, key, proof)
     return candidate, under_visibility(proof, ctx.visibility)
 
 
@@ -385,7 +462,12 @@ def _flush(report: ClassReport, kept: dict[str, ProofResult]) -> None:
 
 
 def _age_class(
-    engine: AgeResidueClass, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
+    engine: AgeResidueClass,
+    ctx: RunContext,
+    report: ClassReport,
+    apply: bool,
+    after: str | None,
+    memory: OverLimitMemory | None = None,
 ) -> str | None:
     """An age-residue class with a trim floor or a budget.
 
@@ -396,7 +478,7 @@ def _age_class(
     """
     trim = engine.trim_roots(ctx)
     if trim is None and engine.klass.max_bytes is None:
-        return _path_class(engine, ctx, report, apply, after)
+        return _path_class(engine, ctx, report, apply, after, memory)
     if trim is not None:
         report.trim = engine.trim_json(trim)
     roots = ctx.config.roots
@@ -410,7 +492,7 @@ def _age_class(
             _deferred(ctx, report, len(found_all) - position)
             return None
         floor = engine.trim_floor if found.root in active else None
-        candidate, proof = _bound_proof(engine, ctx, found, min_age=floor)
+        candidate, proof = _bound_proof(engine, ctx, found, memory, min_age=floor)
         if _cut_short(ctx, proof):
             _flush(report, kept)
             _deferred(ctx, report, len(found_all) - position)
@@ -452,7 +534,7 @@ def _age_class(
         return None
     if engine.klass.max_bytes is not None:
         remaining = [c for c in found_all if str(c.path) not in gone]
-        _budget(engine, ctx, report, apply, remaining, kept)
+        _budget(engine, ctx, report, apply, remaining, kept, memory)
     _flush(report, kept)
     return None
 
@@ -467,6 +549,7 @@ def _budget(
     apply: bool,
     remaining: list[Candidate],
     kept: dict[str, ProofResult],
+    memory: OverLimitMemory | None = None,
 ) -> None:
     """Take the oldest counted entries, each past the budget floor and proved, while the
     counted bytes exceed max_bytes. A partial walk counts a floor of the true total over the
@@ -484,7 +567,9 @@ def _budget(
         path = str(found.path)
         if path not in kept or (kept[path].stage, kept[path].reason) not in BUDGET_EVICTABLE:
             continue
-        candidate, proof = _bound_proof(engine, ctx, found, min_age=klass.budget_min_age_seconds)
+        candidate, proof = _bound_proof(
+            engine, ctx, found, memory, min_age=klass.budget_min_age_seconds
+        )
         if _cut_short(ctx, proof):
             break
         if not proof.proved:
@@ -570,17 +655,20 @@ def _run_class(name: str, ctx: RunContext, after: str | None) -> tuple[ClassRepo
     if isinstance(engine, OwnerRootClass):
         report.over_budget = []
     resume = None
+    memory = OverLimitMemory(ctx.config, name)
     try:
         if isinstance(engine, OwnerProcessClass):
             _process_class(engine, ctx, report, apply)
         elif isinstance(engine, AgeResidueClass):
-            resume = _age_class(engine, ctx, report, apply, after)
+            resume = _age_class(engine, ctx, report, apply, after, memory)
         elif isinstance(engine, OwnerRootClass):
-            resume = _path_class(engine, ctx, report, apply, after)
+            resume = _path_class(engine, ctx, report, apply, after, memory)
             report.nested_scan = engine.nested_scan
     except OSError as error:
         report.status = "failing"
         report.reason = f"{type(error).__name__}-{error.errno}"
+    else:
+        memory.save()
     return report, resume
 
 
@@ -623,25 +711,42 @@ def _hold_at(
 ) -> None:
     if result.outcome != "failing":
         result.outcome = "partial-deferred"
-    if not cursor.problem:
+    if not cursor.problem and not cursor.frozen:
         state.write_json(cursor_path(config, pass_name), {"class_index": index, "after": after})
     for rest in unstarted:
         result.classes.append({"class": rest, "status": "deferred"})
 
 
-def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
+def _classes(
+    config: Config,
+    pass_name: str,
+    ctx: RunContext,
+    result: PassResult,
+    yielded: tuple[str, frozenset[str]] | None = None,
+) -> None:
+    """Run the pass's classes from its cursor. With *yielded* (the running pass and the
+    classes that yield to it) every class is taken from the start, a yielding class reads
+    skipped-busy, and the cursor is left for the next full pass."""
     cursor = load_cursor(config, pass_name)
     if cursor.problem:
         result.reason = f"cursor-unreadable-{cursor.problem}"
     names = config.passes[pass_name].classes
     start = cursor.class_index if cursor.class_index < len(names) else 0
     after = cursor.after if start == cursor.class_index else None
+    if yielded is not None:
+        cursor = dataclasses.replace(cursor, frozen=True)
+        start, after = 0, None
+        if result.outcome != "failing":
+            result.outcome, result.reason = "partial-deferred", f"yield-to-{yielded[0]}"
     for index in range(start, len(names)):
         name = names[index]
         if ctx.expired():
             resume = after if index == start else None
             _hold_at(config, pass_name, cursor, result, index, resume, names[index:])
             return
+        if yielded is not None and name in yielded[1]:
+            result.classes.append({"class": name, "status": "skipped-busy"})
+            continue
         report, resume = _run_class(name, ctx, after if index == start else None)
         result.classes.append(report.as_json())
         if report.status == "failing":
@@ -655,13 +760,17 @@ def _classes(config: Config, pass_name: str, ctx: RunContext, result: PassResult
         if ctx.expired() and index + 1 < len(names):
             _hold_at(config, pass_name, cursor, result, index + 1, None, names[index + 1 :])
             return
-    if not cursor.problem:
+    if not cursor.problem and not cursor.frozen:
         state.write_json(cursor_path(config, pass_name), {})
 
 
-def _purge_roots(config: Config, pass_name: str, dry_run: bool) -> dict[Path, bool]:
+def _purge_roots(
+    config: Config, pass_name: str, dry_run: bool, skip: frozenset[str] = frozenset()
+) -> dict[Path, bool]:
     roots: dict[Path, bool] = {}
     for name in config.passes[pass_name].classes:
+        if name in skip:
+            continue
         klass = config.classes[name]
         if klass.kind not in PURGE_KINDS:
             continue
@@ -701,8 +810,14 @@ def _purge_owners(config: Config, roots: Iterable[Path]) -> dict[Path, ClassConf
     return owners
 
 
-def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
-    roots = _purge_roots(config, pass_name, ctx.dry_run)
+def _purge_quarantine(
+    config: Config,
+    pass_name: str,
+    ctx: RunContext,
+    result: PassResult,
+    skip: frozenset[str] = frozenset(),
+) -> None:
+    roots = _purge_roots(config, pass_name, ctx.dry_run, skip)
     if not roots or ctx.expired():
         return
     report = ClassReport(QuarantinePurge.name, QuarantinePurge.kind)
@@ -768,6 +883,7 @@ def _locked_pass(
     deadline: float,
     event_bound: bool,
     budget: float,
+    yielded: tuple[str, frozenset[str]] | None = None,
 ) -> PassResult:
     commands = deadline if event_bound else budget
     outcome, reason = _pre_run(config, result.trigger, commands, event_bound)
@@ -801,8 +917,9 @@ def _locked_pass(
         event_bound=event_bound,
         budget_deadline=budget,
     )
-    _classes(config, pass_name, ctx, result)
-    _purge_quarantine(config, pass_name, ctx, result)
+    _classes(config, pass_name, ctx, result, yielded)
+    skipped = frozenset() if yielded is None else yielded[1]
+    _purge_quarantine(config, pass_name, ctx, result, skipped)
     _notify_over_budget(config, ctx, result)
     result.event_deadline = event_bound and _any_deferred(result)
     if ctx.unreadable and _residency_unknown(result):
@@ -855,9 +972,15 @@ def run_pass(
             return record(config, PassResult(pass_name, "skipped-busy", trigger, dry_run, started))
         result = PassResult(pass_name, "completed", trigger, dry_run, started)
         other = _running(config, pass_name)
+        yielded = None
         if other is not None:
-            return _yielded(config, pass_name, result, other)
-        _locked_pass(config, pass_name, result, visibility, deadline, event_bound, budget)
+            names = config.passes[pass_name].classes
+            skip = frozenset(name for name in names if config.classes[name].yielding)
+            if skip.issuperset(names):
+                return _yielded(config, pass_name, result, other)
+            if skip:
+                yielded = (other, skip)
+        _locked_pass(config, pass_name, result, visibility, deadline, event_bound, budget, yielded)
     if follow_pressure and not dry_run:
         from host_hygiene import trigger as events
 

@@ -615,6 +615,8 @@ def _residency_and_flock(
         state = flock_state(path, deadline)
         if state == "held":
             return refused("flock", "held")
+        if state == proof.OVER_LIMIT:
+            return refused("flock", proof.OVER_LIMIT)
         if state == "unknown":
             return refused("flock", "unknown")
     return None
@@ -949,6 +951,8 @@ class AgeResidueClass:
     ) -> ProofResult:
         where = path or candidate.path
         if path is None:
+            if candidate.newest is not None:
+                self._newest[where] = candidate.newest
             newest = self.newest(where, ctx.deadline)
             if newest is None:
                 return refused("age", "unknown")
