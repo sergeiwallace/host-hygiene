@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,7 +25,7 @@ from host_hygiene.classes import (
     RunContext,
     build,
 )
-from host_hygiene.config import Config
+from host_hygiene.config import ClassConfig, Config
 from host_hygiene.proof import (
     Candidate,
     Outcome,
@@ -598,16 +601,45 @@ def _purge_roots(config: Config, pass_name: str, dry_run: bool) -> dict[Path, bo
     return roots
 
 
+def _same_dir(path: Path) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _purge_owners(config: Config, roots: Iterable[Path]) -> dict[Path, ClassConfig]:
+    base = ClassConfig(QuarantinePurge.name, QuarantinePurge.kind)
+    owners: dict[Path, ClassConfig] = {}
+    for path in roots:
+        real = _same_dir(path)
+        covering = [
+            klass
+            for klass in config.classes.values()
+            if klass.kind == "owner-root"
+            and any(
+                name in config.roots and _same_dir(config.roots[name].path) == real
+                for name in klass.roots
+            )
+        ]
+        owners[path] = base
+        if covering:
+            owners[path] = dataclasses.replace(
+                base,
+                grace_seconds=max(klass.grace_seconds for klass in covering),
+                nested_scan_max_entries=max(klass.nested_scan_max_entries for klass in covering),
+            )
+    return owners
+
+
 def _purge_quarantine(config: Config, pass_name: str, ctx: RunContext, result: PassResult) -> None:
     roots = _purge_roots(config, pass_name, ctx.dry_run)
     if not roots or ctx.expired():
         return
     report = ClassReport(QuarantinePurge.name, QuarantinePurge.kind)
+    owners = _purge_owners(config, roots)
     try:
         for apply in (True, False):
             chosen = sorted(path for path, applies in roots.items() if applies is apply)
             if chosen:
-                _path_class(QuarantinePurge(chosen), ctx, report, apply, None)
+                _path_class(QuarantinePurge(chosen, owners), ctx, report, apply, None)
     except OSError as error:
         report.status = "failing"
         report.reason = f"{type(error).__name__}-{error.errno}"

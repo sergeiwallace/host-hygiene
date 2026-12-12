@@ -407,6 +407,21 @@ residency and flock proofs run again. The purge is reported as the `quarantine-p
 and follows the `apply` setting of the classes that cover the root: a root covered only by
 `apply = false` classes gets a plan and no delete.
 
+The purge also proves every owner record inside a leftover dead past grace (new in 0.2.1), at
+the age check and again at the re-proof inside the delete. It walks the whole leftover, the
+holder's own top included, with no depth limit, following no symlink, staying on its device and
+skipping reparse points. The grace is the largest `grace_seconds` of the `owner-root` classes
+whose roots include that root, or 60 seconds when none does, and the walk reads at most the
+largest `nested_scan_max_entries` of those classes, or 200000. A record that is alive, unknown
+or dead within its grace keeps the leftover as `owner/nested-owner`. A record that cannot be
+read keeps it as `owner/nested-unproven`. A walk that reaches its entry bound, meets a
+directory it cannot list or a record whose presence it cannot read, or runs into the pass
+deadline keeps it as `owner/nested-unscanned`. Each pass report counts these under the
+`quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
+--json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
+as before, and one whose owner is proved dead clears on the first pass after its grace, once
+the other proofs hold (on Windows, see the `MAX_PATH` limit under Platform notes).
+
 `bytes_freed` counts allocated blocks (`st_blocks * 512`) on POSIX, so a sparse file counts
 what it held on disk, not its apparent size. Windows counts the file size.
 
@@ -601,7 +616,11 @@ root-owned parent, which takes a privilege escalation, and that is outside the m
   never hit.
 - Windows: there is no flock. The lock proof opens each file with an exclusive sharing mode; a
   file another process holds open fails that open and reads as locked. `msvcrt.locking` is a
-  byte-range lock, not a flock, and is not used. Residency uses the Restart Manager. Deletes go
+  byte-range lock, not a flock, and is not used. Residency uses the Restart Manager, which
+  gives no answer for a file path of 260 characters (`MAX_PATH`) or more, so such a candidate
+  reads `residency/restart-manager-unknown` and is kept. The re-proof of a quarantine
+  leftover runs inside a fresh holder, 33 characters deeper, so a deep leftover can stay in
+  quarantine on Windows after its owner is dead; `status --json` lists it. Deletes go
   by handle: the entry is opened with `DELETE`, its identity compared, a read-only bit cleared
   through that handle, and the delete disposition set on the same handle. A sharing violation
   on the open is retried once, then the candidate is refused with `sharing-violation`. Processes are ended with `OpenProcess` and `TerminateProcess` after
