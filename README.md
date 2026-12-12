@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.3"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.4"
 ```
 
 ## Releasing
@@ -88,6 +88,8 @@ apply = false               # false: plan only, never delete or signal
 state_dir = "auto"          # history, cursors, the event queue, the scheduler record
 event_budget_seconds = 120  # time for an event's passes after its grace wait; >= term_seconds + 30
 delete_veto = []            # argv run with candidate paths on stdin; a printed path is kept
+veto_batch = 200            # paths per veto call, an integer >= 1; each batch is reclaimed first
+veto_timeout_seconds = 60   # a veto call past this keeps its batch as veto/unjudged; > 0
 scheduler = "native"        # native; hook only inside a profile, with a reason
 pre_run = []                # argv run before each pass: 0 runs, 75 holds, other codes fail;
                             # a held pass still measures, see Pressure and pre_run
@@ -209,12 +211,24 @@ Class kinds:
   residency alone keeps the root. One pid is signalled at a time; there is no group signal.
 - `age-residue` removes entries matching `match` (and not `exclude`) older than
   `min_age_seconds` (at least 600). It must list its proofs in `require`, from `not-resident`,
-  `no-flock`, `visible` and `not-tmpdir`. `not-tmpdir` (new in 0.2.0) keeps a candidate while
+  `no-flock`, `visible`, `not-tmpdir` and `not-argv`. `not-tmpdir` (new in 0.2.0) keeps a candidate while
   any same-user process has `TMPDIR`, `TEMP` or `TMP` equal to the candidate or inside it
   (`tmpdir/in-use`), so the idle temp dir of a running session is never removed for its age.
   A same-user process whose environment cannot be read keeps every candidate as
   `tmpdir/unknown`, unless `[package] residency_unreadable_allow` trusts it; the proof runs
-  again after the move into quarantine. `no-flock` probes every file in a directory candidate, and a
+  again after the move into quarantine. `not-argv` (new in 0.2.4) keeps a candidate while any
+  same-user process, the running pass included, has a command-line element, or the value of
+  an `--opt=value` element, equal to the candidate or inside it (`argv/named`, with the pid),
+  so a live `pytest --basetemp=<dir>` run that holds no open file between tests keeps its
+  tree. A relative element is resolved against that process's working directory, and both
+  sides are compared after realpath and normcase, so a symlink alias or a Windows case variant
+  names the candidate too. A process whose owner or command line cannot be read, or whose
+  working directory cannot be read while it has a relative argument after `argv[0]` or a
+  relative `--opt=value` value, keeps every candidate as `argv/unknown`, with the pid and the
+  field in the detail. `residency_unreadable_allow` does not exempt this proof, since it
+  certifies only that a process holds no file; a zombie counts as gone. The proof runs again
+  after the move into quarantine, against the candidate's original path. A long-lived process
+  that only names a path, such as `tail -f`, keeps that tree while it runs. `no-flock` probes every file in a directory candidate, and a
   regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
   device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
   `flock/unknown` and is kept. With `trim_min_age_seconds` (new in 0.2.0, at least 600) the
@@ -359,7 +373,8 @@ record carries `event_deadline: true`:
 Unless something in it failed, `status` counts such a record as neither a success nor a
 failure: it does not set the last success, and it neither breaks nor extends a run of failing
 records. A command or `pre_run` that reaches its own configured timeout is `failing` on every
-path. A `delete_veto` that is not started or does not answer keeps its whole batch, and a
+path. A `delete_veto` call that is not started or does not answer keeps its whole batch as
+`veto/unjudged`, and a
 `pre_run` that fails for any other reason fails the pass before any class runs.
 
 A scheduled `run --pass`, and a pass the hook backend runs because it is overdue (`hook-due`),
@@ -491,6 +506,15 @@ or through `Start-Process` on Windows.
   none. A tree with a directory the user cannot read or search fails the manifest scan and is
   kept as `manifest/unknown`, before any proof and with no mode changed. A removal that still
   fails leaves the candidate in quarantine for the next pass to retry.
+- A `delete_veto` command is asked about the proved candidates in batches of at most
+  `veto_batch` paths (default 200), one path per stdin line, each call given
+  `veto_timeout_seconds` (default 60). Each batch is reclaimed, or listed as `would_remove` on
+  a dry run, before the next call, so a slow veto still lets a pass make progress. An exit 0
+  keeps exactly the paths it printed (`veto/kept-by-veto`), so an exit 0 with no output
+  approves the whole batch. A call that cannot start, runs past its timeout or exits with any
+  other code keeps its whole batch as `veto/unjudged`, with the cause in the detail, and the
+  next batch is still judged. Once the pass deadline passes no further batch is judged and the
+  rest are deferred (since 0.2.4).
 - A delete never crosses a mount boundary or follows a symlink out of its root.
 - The quarantine dir must be owned by the running user with mode 0700 (POSIX); a dir another
   user created, or one with a looser mode, refuses the delete with `quarantine-unusable`.

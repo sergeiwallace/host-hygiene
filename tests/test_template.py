@@ -1,4 +1,4 @@
-"""The shipped template exercises every 0.2.0 key and still checks clean on every profile."""
+"""The shipped template exercises every 0.2.0 and 0.2.4 key and checks clean on every profile."""
 
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ def test_given_the_template_when_config_check_runs_then_trim_budget_and_memory_a
     budgeted = [c for c in classes.values() if c["kind"] == "age-residue" and "max_bytes" in c]
     assert budgeted and all("trim_min_age_seconds" in c for c in budgeted)
     assert [n for n, c in classes.items() if c.get("target") == "trim"] == ["uv-cache-trim"]
+    assert (effective["veto_batch"], effective["veto_timeout_seconds"]) == (200, 60.0)
+    assert "not-argv" in classes["tmp-residue"]["require"]
     passes = effective["passes"]
     assert "memory-pressure" in passes["fast"]["on"]
     assert passes["cache-trim"]["classes"] == ["uv-cache-trim"]

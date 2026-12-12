@@ -282,6 +282,8 @@ class Config:
             "scheduler_reason": self.package.scheduler_reason,
             "state_dir": str(self.package.state_dir),
             "event_budget_seconds": self.package.event_budget_seconds,
+            "veto_batch": self.package.veto_batch,
+            "veto_timeout_seconds": self.package.veto_timeout_seconds,
             "roots": {name: str(item.path) for name, item in self.roots.items()},
             "volumes": {item.name: str(item.path) for item in self.volumes},
             "pressure": dataclasses.asdict(self.pressure),
@@ -312,11 +314,14 @@ TUNING_KEYS = (
 
 def _tuning(klass: ClassConfig) -> dict[str, Any]:
     defaults = ClassConfig(klass.name, klass.kind)
-    return {
+    found: dict[str, Any] = {
         key: getattr(klass, key)
         for key in TUNING_KEYS
         if key in CLASS_KEYS[klass.kind] and getattr(klass, key) != getattr(defaults, key)
     }
+    if "require" in CLASS_KEYS[klass.kind]:
+        found["require"] = list(klass.require)
+    return found
 
 
 def default_path() -> Path:
