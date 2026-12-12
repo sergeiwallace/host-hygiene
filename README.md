@@ -184,7 +184,9 @@ Class kinds:
   read dead past `grace_seconds`. A record that does not is kept as `owner/nested-owner`, a
   record that cannot be read as `owner/nested-unproven`, and a walk that reads more than
   `nested_scan_max_entries` entries, meets an unreadable directory or finds a directory below
-  the depth limit as `owner/nested-unscanned`; each names the path. The proof runs again on
+  the depth limit as `owner/nested-unscanned`; each names the path. Since 0.2.4 the
+  nested-owner proof fails closed on an unreadable owner record and stops at the pass
+  deadline, both as `owner/nested-unscanned` (#26). The proof runs again on
   the quarantined tree before removal. With no `delete_veto` a dead chain goes in one pass.
   When a `delete_veto` command keeps a root while it sees deeper owner records, a dead chain
   clears one level per pass, deepest first, so a chain d levels deep is gone within d + 1
