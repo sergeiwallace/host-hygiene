@@ -17,9 +17,7 @@ from host_hygiene.schedule.native import PassSpec, render
 
 ACTIVATION_RELATIVE = ("OnActiveSec", "OnStartupSec")
 TASK = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
-DEFECTIVE_TIMER = (
-    "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=300s\nPersistent=true\nUnit=x.service\n"
-)
+DEFECTIVE_TIMER = "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=300s\nPersistent=true\nUnit=x.service\n"
 
 
 def _timer_settings(text: str) -> dict[str, str]:
@@ -65,9 +63,7 @@ def test_given_a_pass_when_macos_renders_it_then_the_first_run_is_at_load(home, 
 
 
 @pytest.mark.parametrize("on_logon", [False, True])
-def test_given_a_pass_when_windows_renders_it_then_the_first_run_is_at_registration(
-    home, on_logon
-):
+def test_given_a_pass_when_windows_renders_it_then_the_first_run_is_at_registration(home, on_logon):
     spec = PassSpec("fast", 300, ("C:\\py.exe", "-m", "host_hygiene"), on_logon=on_logon)
 
     text = render([spec], "windows")["host-hygiene-fast.xml"]

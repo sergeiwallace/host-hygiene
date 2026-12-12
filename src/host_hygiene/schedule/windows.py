@@ -63,7 +63,9 @@ class WindowsBackend(Backend):
             "        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
             "      </Repetition>\n"
             "    </TimeTrigger>\n",
-            "    <RegistrationTrigger>\n      <Enabled>true</Enabled>\n    </RegistrationTrigger>\n",
+            "    <RegistrationTrigger>\n"
+            "      <Enabled>true</Enabled>\n"
+            "    </RegistrationTrigger>\n",
         ]
         if spec.on_logon:
             triggers.append(
