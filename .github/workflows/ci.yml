@@ -28,6 +28,10 @@ jobs:
           enable-cache: true
       - name: Sync
         run: uv sync --locked
+      - name: Defender
+        shell: pwsh
+        continue-on-error: true
+        run: Get-MpComputerStatus | Select-Object AMRunningMode, RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled | Format-List
       - name: Clock and spawn
         shell: bash
         run: |

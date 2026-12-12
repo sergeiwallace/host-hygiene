@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from host_hygiene._trace import mark
+
 SCHEDULER_RECORD = "scheduler.json"
 DEFERRED_FILE = "deferred.json"
 BACKENDS = ("native", "cron", "hook")
@@ -50,7 +52,9 @@ def replace_file(source: Path, target: Path) -> None:
 
 def write_json(path: Path, value: Any) -> bool:
     path = Path(path)
+    mark(f"write_json:start {path.name}")
     current = read_json(path, expect=object)
+    mark("write_json:read")
     if current.corrupt:
         return False
     if current.value is not None and current.value == value:
@@ -58,9 +62,13 @@ def write_json(path: Path, value: Any) -> bool:
     staging = path.with_name(f".{path.name}.{os.getpid()}.staging")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        mark("write_json:mkdir")
         staging.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+        mark("write_json:written")
         replace_file(staging, path)
-    except OSError:
+        mark("write_json:replaced")
+    except OSError as error:
+        mark(f"write_json:error {error!r}")
         return False
     return True
 

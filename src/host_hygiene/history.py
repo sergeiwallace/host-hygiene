@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from host_hygiene._trace import mark
 from host_hygiene.state import replace_file
 
 SCHEMA = 1
@@ -68,15 +69,22 @@ def record_run(mechanism: str, run: Mapping[str, object], *, root: Path) -> OSEr
         trimmed["truncated"] = True
         line = json.dumps(trimmed, sort_keys=True, default=str).encode() + b"\n"
     try:
+        mark("history:start")
         path.parent.mkdir(parents=True, exist_ok=True)
+        mark("history:mkdir")
         _rotate(path)
+        mark("history:rotate")
         prefix = b"\n" if _ends_without_newline(path) else b""
+        mark("history:tail-read")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags, 0o644)
+        mark("history:opened")
         try:
             os.write(descriptor, prefix + line)
+            mark("history:wrote")
         finally:
             os.close(descriptor)
+            mark("history:closed")
     except OSError as error:
         return error
     return None
