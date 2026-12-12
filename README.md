@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.0"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.1"
 ```
 
 ## Releasing
@@ -405,6 +405,20 @@ quarantine path that is a symlink. Each leftover goes through the same bound del
 residency and flock proofs run again. The purge is reported as the `quarantine-purge` class
 and follows the `apply` setting of the classes that cover the root: a root covered only by
 `apply = false` classes gets a plan and no delete.
+
+The purge also proves every owner record inside a leftover dead past grace (new in 0.2.1), at
+the age check and again at the re-proof inside the delete. It walks the whole leftover, the
+holder's own top included, with no depth limit, following no symlink, staying on its device and
+skipping reparse points. The grace is the largest `grace_seconds` of the `owner-root` classes
+whose roots include that root, or 60 seconds when none does, and the walk reads at most the
+largest `nested_scan_max_entries` of those classes, or 200000. A record that is alive, unknown
+or dead within its grace keeps the leftover as `owner/nested-owner`. A record that cannot be
+read keeps it as `owner/nested-unproven`. A walk that reaches its entry bound, meets a
+directory it cannot list or a record whose presence it cannot read, or runs into the pass
+deadline keeps it as `owner/nested-unscanned`. Each pass report counts these under the
+`quarantine-purge` class's `refused` and names the directory in the entry's `detail`; `status
+--json` still lists the leftover's entries and bytes. A leftover holding no owner record purges
+as before, and one whose owner is proved dead clears on the first pass after its grace.
 
 `bytes_freed` counts allocated blocks (`st_blocks * 512`) on POSIX, so a sparse file counts
 what it held on disk, not its apparent size. Windows counts the file size.

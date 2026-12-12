@@ -374,12 +374,62 @@ def _owner_dead_past_grace(
     return record, None
 
 
+def _leftover_record_proof(
+    directory: str, bound: ClassConfig, ctx: RunContext
+) -> ProofResult | None:
+    try:
+        os.lstat(os.path.join(directory, owner.OWNER_FILE))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _nested_refusal("nested-unscanned", directory)
+    record, refusal = _owner_dead_past_grace(Path(directory), bound, ctx)
+    if record is None:
+        return _nested_refusal("nested-unproven", directory)
+    if refusal is not None:
+        return _nested_refusal("nested-owner", directory)
+    return None
+
+
+def _leftover_owner_proof(where: Path, bound: ClassConfig, ctx: RunContext) -> ProofResult | None:
+    try:
+        top = os.lstat(where)
+    except OSError:
+        return _nested_refusal("nested-unscanned", str(where))
+    if not real_dir(top):
+        return None
+    stack = [str(where)]
+    seen = 0
+    while stack:
+        if ctx.expired():
+            return _nested_refusal("nested-unscanned", str(where))
+        directory = stack.pop()
+        refusal = _leftover_record_proof(directory, bound, ctx)
+        if refusal is not None:
+            return refusal
+        try:
+            entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
+        except OSError:
+            return _nested_refusal("nested-unscanned", directory)
+        for entry in entries:
+            seen += 1
+            if seen > bound.nested_scan_max_entries:
+                return _nested_refusal("nested-unscanned", str(where))
+            descends = _descends(entry, top)
+            if descends is None:
+                return _nested_refusal("nested-unscanned", entry.path)
+            if descends:
+                stack.append(entry.path)
+    return None
+
+
 class QuarantinePurge:
     name = "quarantine-purge"
     kind = "quarantine"
 
-    def __init__(self, roots: list[Path]) -> None:
+    def __init__(self, roots: list[Path], owners: dict[Path, ClassConfig]) -> None:
         self.roots = roots
+        self.owners = owners
 
     def candidates(self, ctx: RunContext) -> Iterable[Candidate]:
         for root in self.roots:
@@ -408,6 +458,9 @@ class QuarantinePurge:
                 return refused("age", "unknown")
             if ctx.now - newest < ctx.config.package.quarantine_grace_seconds:
                 return refused("age", "within-grace")
+        refusal = _leftover_owner_proof(where, self.owners[candidate.root], ctx)
+        if refusal is not None:
+            return refusal
         refusal = _residency_and_flock(
             where, snapshot or ctx.fresh_snapshot(), residency=True, flock=True
         )
