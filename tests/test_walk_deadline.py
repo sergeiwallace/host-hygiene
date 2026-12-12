@@ -33,6 +33,20 @@ def slow_reads(setup, monkeypatch):
     monkeypatch.setattr(os, "scandir", scandir)
 
 
+@pytest.fixture
+def slow_stats(setup, monkeypatch):
+    """Every lstat under the configured root waits, so one wide directory is slow to walk."""
+    real = os.lstat
+    root = os.path.realpath(setup.root)
+
+    def lstat(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)).startswith(root):
+            time.sleep(READ_SECONDS)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
 def _deep(top) -> None:
     for index in range(DIRECTORIES):
         (top / f"d{index:03d}").mkdir()
@@ -118,6 +132,40 @@ def test_given_slow_reads_when_an_age_proof_walks_a_tree_then_it_is_deferred_by_
     assert report["status"] == "deferred"
     assert report["deferred"] == 1
     assert report["refused"] == {}
+    assert job.exists()
+
+
+def test_given_slow_stats_in_one_wide_directory_when_an_age_proof_runs_then_it_is_deferred(
+    setup, capsys, slow_stats
+):
+    setup.write(
+        f"""
+        [[class]]
+        name = "residue"
+        kind = "age-residue"
+        roots = ["tmp"]
+        match = ["job-*"]
+        min_age_seconds = 3600
+        require = ["visible"]
+
+        [[pass]]
+        name = "fast"
+        classes = ["residue"]
+        every_seconds = 300
+        time_budget_seconds = {BUDGET_SECONDS}
+        """
+    )
+    job = setup.root / "job-1"
+    job.mkdir()
+    for index in range(DIRECTORIES):
+        (job / f"f{index:03d}").write_text("x")
+    _aged(job, 86400)
+
+    value, took = _run(capsys, setup)
+
+    report = value["classes"][0]
+    assert took < BUDGET_SECONDS + SLACK_SECONDS
+    assert (report["status"], report["deferred"], report["refused"]) == ("deferred", 1, {})
     assert job.exists()
 
 

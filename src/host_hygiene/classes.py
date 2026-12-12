@@ -335,6 +335,8 @@ def _nested_owner_roots(
             return
         directory, level = stack.pop()
         for entry in _entries(directory):
+            if past(deadline):
+                return
             seen += 1
             if seen > klass.nested_scan_max_entries:
                 return

@@ -156,6 +156,8 @@ def bind(
             except OSError:
                 return None
             for entry in entries:
+                if past(deadline):
+                    return None
                 try:
                     entry_info = os.lstat(entry.path)
                     manifest.add(path_identity(entry.path))
@@ -631,6 +633,8 @@ def tree_files(path: Path, limit: int, deadline: float | None = None) -> list[Pa
         except OSError:
             return None
         for entry in entries:
+            if past(deadline):
+                return None
             try:
                 if _walks(entry):
                     stack.append(Path(entry.path))
@@ -657,6 +661,8 @@ def tree_entries(path: Path, limit: int, deadline: float | None = None) -> list[
         except OSError:
             return None
         for entry in entries:
+            if past(deadline):
+                return None
             found.append(Path(entry.path))
             if len(found) > limit:
                 return None
