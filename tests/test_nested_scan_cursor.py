@@ -130,7 +130,7 @@ def test_given_dead_nested_roots_past_one_share_when_passes_repeat_then_every_on
     children.stop(leg)
 
     scans = []
-    for _ in range(15):
+    for _ in range(2 * len(dead) + 2):
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
         scans.append(_by_class(value)["scratch"]["nested_scan"]["status"])
@@ -157,7 +157,7 @@ def test_given_a_dry_run_cut_by_the_share_when_the_next_runs_then_it_resumes_whe
     children.stop(leg)
 
     planned: list[str] = []
-    for _ in range(15):
+    for _ in range(2 * len(dead) + 2):
         value, _ = _pass(capsys, setup, "--dry-run")
         report = _by_class(value)["scratch"]
         planned.extend(report["plan"])
@@ -194,3 +194,31 @@ def test_given_an_invalid_nested_scan_share_then_config_check_refuses_it(setup, 
 
     assert code == 2
     assert "nested_scan_seconds must be a positive number" in err
+
+
+def test_given_a_share_shorter_than_one_directory_read_when_passes_repeat_then_each_advances(
+    setup, children, capsys, slow_reads
+):
+    """A slow disk can make one directory read outlast the whole share. Each pass must still
+    judge at least one entry the last pass did not, or the cursor never moves and the roots
+    past it are never reaped."""
+    _write(
+        setup, budget=3.0 * TIME_SCALE, depth=2, share=f"nested_scan_seconds = {0.3 * READ_SECONDS}"
+    )
+    top = _live_wide_root(setup, children, 6)
+    leg = children.start()
+    dead = [
+        owner.create_root(top / f"d{index:03d}", label="cx", pid=leg.pid, producer="test")
+        for index in range(6)
+    ]
+    children.stop(leg)
+
+    planned: list[str] = []
+    for _ in range(3 * len(dead)):
+        value, _ = _pass(capsys, setup, "--dry-run")
+        report = _by_class(value)["scratch"]
+        planned.extend(report["plan"])
+        if report["nested_scan"]["status"] == "complete":
+            break
+
+    assert sorted(set(planned)) == sorted(str(path) for path in dead)
