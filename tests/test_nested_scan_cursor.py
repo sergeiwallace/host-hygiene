@@ -1,0 +1,196 @@
+"""The nested owner-root scan resumes across passes and stops at its class's share of the pass,
+so a tree too large to walk in one pass neither starves the classes after it nor goes unscanned.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+from conftest import TIME_SCALE, cli_json, run_cli
+
+from host_hygiene import owner
+
+READ_SECONDS = 0.05 * TIME_SCALE
+SLACK_SECONDS = 1.5 * TIME_SCALE
+
+
+@pytest.fixture
+def slow_reads(setup, monkeypatch):
+    """Every directory read under the configured root waits, as on a disk other walkers
+    saturate."""
+    real = os.scandir
+    root = os.path.realpath(setup.root)
+
+    def scandir(path="."):
+        if os.path.realpath(os.fspath(path)).startswith(root):
+            time.sleep(READ_SECONDS)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def _write(setup, *, budget: float, depth: int, share: str = "") -> None:
+    """A nested owner-root class, then an age class after it. A small manifest limit keeps a
+    wide live root from being bound in full, as a live root past the limit is on a real host."""
+    body = f"""
+    [[class]]
+    name = "scratch"
+    kind = "owner-root"
+    roots = ["tmp"]
+    grace_seconds = 0
+    nested_depth = {depth}
+    {share}
+
+    [[class]]
+    name = "later"
+    kind = "age-residue"
+    roots = ["tmp"]
+    match = ["job-*"]
+    require = ["visible"]
+
+    [[pass]]
+    name = "fast"
+    classes = ["scratch", "later"]
+    every_seconds = 300
+    time_budget_seconds = {budget}
+    """
+    setup.write(body, package="manifest_limit = 5")
+
+
+def _live_wide_root(setup, children, width: int):
+    holder = children.start()
+    top = owner.create_root(setup.root, label="session", pid=holder.pid, producer="test")
+    for index in range(width):
+        (top / f"d{index:03d}").mkdir()
+    return top
+
+
+def _pass(capsys, setup, *extra: str) -> tuple[dict, float]:
+    started = time.monotonic()
+    code, value = cli_json(capsys, "run", "--pass", "fast", *extra, "--config", str(setup.file))
+    took = time.monotonic() - started
+    assert code == 0
+    return value, took
+
+
+def _by_class(value: dict) -> dict[str, dict]:
+    return {item["class"]: item for item in value["classes"]}
+
+
+def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_later_class_runs(
+    setup, children, capsys, slow_reads
+):
+    budget = 1.0 * TIME_SCALE
+    _write(setup, budget=budget, depth=4)
+    _live_wide_root(setup, children, 60)
+
+    statuses = []
+    for _ in range(8):
+        value, took = _pass(capsys, setup)
+        assert took < budget + SLACK_SECONDS
+        statuses.append(_by_class(value)["later"]["status"])
+        if statuses[-1] == "completed":
+            break
+
+    assert statuses[-1] == "completed", statuses
+
+
+def test_given_a_nested_scan_share_when_the_walk_outlasts_it_then_the_later_class_runs_same_pass(
+    setup, children, capsys, slow_reads
+):
+    budget = 3.0 * TIME_SCALE
+    _write(setup, budget=budget, depth=4, share=f"nested_scan_seconds = {0.5 * TIME_SCALE}")
+    top = _live_wide_root(setup, children, 60)
+
+    value, took = _pass(capsys, setup)
+
+    reports = _by_class(value)
+    assert took < budget
+    assert value["outcome"] == "completed"
+    assert reports["scratch"]["status"] == "completed"
+    assert reports["scratch"]["refused"] == {"manifest/unknown": 1}
+    assert reports["scratch"]["nested_scan"]["status"] == "partial"
+    assert reports["scratch"]["nested_scan"]["next"]["top"] == str(top)
+    assert reports["later"]["status"] == "completed"
+
+
+def test_given_dead_nested_roots_past_one_share_when_passes_repeat_then_every_one_is_reaped(
+    setup, children, capsys, slow_reads
+):
+    budget = 4.0 * TIME_SCALE
+    _write(setup, budget=budget, depth=2, share=f"nested_scan_seconds = {0.3 * TIME_SCALE}")
+    top = _live_wide_root(setup, children, 30)
+    leg = children.start()
+    dead = [
+        owner.create_root(top / f"d{index:03d}", label="cx", pid=leg.pid, producer="test")
+        for index in range(30)
+    ]
+    children.stop(leg)
+
+    scans = []
+    for _ in range(15):
+        value, took = _pass(capsys, setup)
+        assert took < budget + SLACK_SECONDS
+        scans.append(_by_class(value)["scratch"]["nested_scan"]["status"])
+        if not any(path.exists() for path in dead):
+            break
+
+    assert [path for path in dead if path.exists()] == []
+    assert "partial" in scans
+    assert top.exists()
+
+
+def test_given_a_dry_run_cut_by_the_share_when_the_next_runs_then_it_resumes_where_it_stopped(
+    setup, children, capsys, slow_reads
+):
+    _write(
+        setup, budget=3.0 * TIME_SCALE, depth=2, share=f"nested_scan_seconds = {0.3 * TIME_SCALE}"
+    )
+    top = _live_wide_root(setup, children, 30)
+    leg = children.start()
+    dead = [
+        owner.create_root(top / f"d{index:03d}", label="cx", pid=leg.pid, producer="test")
+        for index in range(30)
+    ]
+    children.stop(leg)
+
+    planned: list[str] = []
+    for _ in range(15):
+        value, _ = _pass(capsys, setup, "--dry-run")
+        report = _by_class(value)["scratch"]
+        planned.extend(report["plan"])
+        if report["nested_scan"]["status"] == "complete":
+            break
+
+    assert sorted(set(planned)) == sorted(str(path) for path in dead)
+    assert all(path.exists() for path in dead)
+    assert len(planned) < 2 * len(dead)
+
+
+def test_given_a_corrupt_nested_cursor_when_a_pass_runs_then_it_scans_from_the_start_and_says_so(
+    setup, children, capsys
+):
+    _write(setup, budget=30, depth=2)
+    top = _live_wide_root(setup, children, 2)
+    cursor = setup.state / "cursors" / "nested" / "scratch.json"
+    cursor.parent.mkdir(parents=True)
+    cursor.write_text("not json")
+
+    value, _ = _pass(capsys, setup)
+
+    report = _by_class(value)["scratch"]
+    assert report["status"] == "completed"
+    assert report["nested_scan"] == {"status": "complete", "next": None, "cursor": "malformed"}
+    assert top.exists()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", '"30"'])
+def test_given_an_invalid_nested_scan_share_then_config_check_refuses_it(setup, capsys, value):
+    _write(setup, budget=30, depth=2, share=f"nested_scan_seconds = {value}")
+
+    code, _, err = run_cli(capsys, "config", "check", "--config", str(setup.file))
+
+    assert code == 2
+    assert "nested_scan_seconds must be a positive number" in err
