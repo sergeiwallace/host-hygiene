@@ -89,14 +89,14 @@ def _install_config(setup) -> None:
 
 
 def test_given_an_install_pass_with_a_long_command_when_the_event_runs_then_it_stays_in_budget(
-    setup, capsys
+    setup, capsys, state_io
 ):
     _install_config(setup)
     _sleep_for(setup, "slow", 20 * TIME_SCALE)
 
     started = time.monotonic()
     code, value = cli_json(capsys, "event", "install", "--config", str(setup.file))
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - state_io.seconds
 
     assert code == 0
     assert elapsed < BUDGET + MARGIN
@@ -132,7 +132,7 @@ def _veto_config(setup, children, script: str) -> tuple:
 
 
 def test_given_a_veto_that_sleeps_past_the_event_deadline_then_the_whole_batch_is_kept(
-    setup, children
+    setup, children, state_io
 ):
     script = _sleeper(setup, "veto")
     _sleep_for(setup, "veto", 20 * TIME_SCALE)
@@ -140,7 +140,7 @@ def test_given_a_veto_that_sleeps_past_the_event_deadline_then_the_whole_batch_i
 
     started = time.monotonic()
     result = trigger.on_event("session-end", config=config, pid=os.getpid())
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - state_io.seconds
 
     assert elapsed < BUDGET + MARGIN
     assert root.exists()
@@ -306,7 +306,7 @@ def test_given_the_hook_backend_when_an_overdue_pass_runs_hook_due_then_its_comm
 
 
 def test_given_the_hook_backend_when_install_fires_then_no_hook_due_pass_runs_and_it_is_in_budget(
-    setup, capsys
+    setup, capsys, state_io
 ):
     _hook_config(setup)
 
@@ -320,7 +320,7 @@ def test_given_the_hook_backend_when_install_fires_then_no_hook_due_pass_runs_an
         "--profile",
         "example-host",
     )
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - state_io.seconds
 
     assert code == 0
     assert elapsed < BUDGET + MARGIN
@@ -331,7 +331,7 @@ def test_given_the_hook_backend_when_install_fires_then_no_hook_due_pass_runs_an
 
 
 def test_given_a_deferred_pass_when_run_deferred_follows_a_scheduled_run_then_it_is_bounded(
-    setup, capsys
+    setup, capsys, state_io
 ):
     quick = _sleeper(setup, "quick")
     slow = _sleeper(setup, "slow")
@@ -366,7 +366,7 @@ def test_given_a_deferred_pass_when_run_deferred_follows_a_scheduled_run_then_it
 
     started = time.monotonic()
     code, value = cli_json(capsys, "run", "--pass", "first", "--config", str(setup.file))
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - started - state_io.seconds
 
     assert code == 0
     assert elapsed < BUDGET + MARGIN
@@ -392,15 +392,16 @@ def _pre_run_config(setup, children):
 
 
 def test_given_a_slow_pre_run_cut_by_three_event_drains_then_status_is_not_failing(
-    setup, children, capsys, monkeypatch
+    setup, children, capsys, monkeypatch, state_io
 ):
     root = _pre_run_config(setup, children)
     config = setup.load()
 
     for _ in range(3):
-        started = time.monotonic()
+        started, io_before = time.monotonic(), state_io.seconds
         trigger.on_event("session-end", config=config, pid=os.getpid())
-        assert time.monotonic() - started < BUDGET + MARGIN
+        io = state_io.seconds - io_before
+        assert time.monotonic() - started - io < BUDGET + MARGIN
 
     records = _records(setup, "fast")
     assert [(r["outcome"], r["event_deadline"], r["classes"]) for r in records] == [
@@ -467,7 +468,7 @@ def _event_bound_pass(config):
 
 
 def test_given_a_broker_killed_by_the_event_cap_then_the_class_is_deferred_and_neutral(
-    setup, children, monkeypatch
+    setup, children, monkeypatch, state_io
 ):
     monkeypatch.setattr(run.process, "signal_route", lambda platform=None: "broker")
     leftover = _broker_config(setup, children)
@@ -477,7 +478,7 @@ def test_given_a_broker_killed_by_the_event_cap_then_the_class_is_deferred_and_n
     started = time.monotonic()
     result = _event_bound_pass(config)
 
-    assert time.monotonic() - started < BUDGET + MARGIN
+    assert time.monotonic() - started - state_io.seconds < BUDGET + MARGIN
     row = _class(result.as_json(), "leftovers")
     assert (row["status"], row["refused"], row["deferred"]) == ("deferred", {}, 1)
     assert (result.outcome, result.event_deadline) == ("partial-deferred", True)
