@@ -76,6 +76,9 @@ def _pass(capsys, setup, *extra: str) -> tuple[dict, float]:
 
 
 def _by_class(value: dict) -> dict[str, dict]:
+    """The pass's class reports by name. A pass that resumes at a later class after the last
+    pass ran out of time reports only the classes it ran, so a loop over passes skips a pass
+    that did not run the class it reads."""
     return {item["class"]: item for item in value["classes"]}
 
 
@@ -98,7 +101,7 @@ def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_late
         statuses.append(reports["later"]["status"])
         if statuses[-1] == "completed":
             break
-        following = reports["scratch"]["nested_scan"]["next"]
+        following = reports["scratch"]["nested_scan"]["next"] if "scratch" in reports else None
         if following is not None:
             assert not reached or following["at"] > reached[-1], (reached, following)
             reached.append(following["at"])
@@ -142,7 +145,9 @@ def test_given_dead_nested_roots_past_one_share_when_passes_repeat_then_every_on
     for _ in range(2 * len(dead) + 2):
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
-        scans.append(_by_class(value)["scratch"]["nested_scan"]["status"])
+        report = _by_class(value).get("scratch")
+        if report is not None:
+            scans.append(report["nested_scan"]["status"])
         if not any(path.exists() for path in dead):
             break
 
@@ -168,7 +173,9 @@ def test_given_a_dry_run_cut_by_the_share_when_the_next_runs_then_it_resumes_whe
     planned: list[str] = []
     for _ in range(2 * len(dead) + 2):
         value, _ = _pass(capsys, setup, "--dry-run")
-        report = _by_class(value)["scratch"]
+        report = _by_class(value).get("scratch")
+        if report is None:
+            continue
         planned.extend(report["plan"])
         if report["nested_scan"]["status"] == "complete":
             break
@@ -225,7 +232,9 @@ def test_given_a_share_shorter_than_one_directory_read_when_passes_repeat_then_e
     planned: list[str] = []
     for _ in range(3 * len(dead)):
         value, _ = _pass(capsys, setup, "--dry-run")
-        report = _by_class(value)["scratch"]
+        report = _by_class(value).get("scratch")
+        if report is None:
+            continue
         planned.extend(report["plan"])
         if report["nested_scan"]["status"] == "complete":
             break
