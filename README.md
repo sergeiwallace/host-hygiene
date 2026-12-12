@@ -30,7 +30,7 @@ Its only runtime dependencies are `psutil` and `platformdirs`.
 Or from a tagged release, without a checkout. Each `vX.Y.Z` tag has a GitHub Release carrying the wheel and the sdist:
 
 ```sh
-uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.8"
+uv tool install "git+https://github.com/sergeiwallace/host-hygiene@v0.2.9"
 ```
 
 ## Releasing
@@ -665,8 +665,11 @@ process's uids are denied, on Windows when `username()` is denied), so it errs t
 roots.
 
 The `run` result, `status --json` and the `status` text name the cause: each unreadable
-process's pid, name and executable (or `unreadable`), up to 20 with a count of the rest, and a
-pointer to `residency_unreadable_allow`.
+process's pid, name, executable (or `unreadable`) and the read that was denied (`cwd`,
+`open_files`, `maps` on Linux, or `owner`; `denied` in JSON), up to 20 with a count of the rest,
+and a pointer to `residency_unreadable_allow`. A non-dumpable process, such as an Airflow 3
+worker, typically reads its executable, cwd and maps and denies only `open_files`; the veto
+stays, as a file it holds cannot be ruled out.
 
 `[package] residency_unreadable_allow` lets you declare that a specific unreadable process
 holds no file in a reap root. Each entry declares that its executable never holds files
