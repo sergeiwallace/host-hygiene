@@ -743,6 +743,7 @@ def _denied(report) -> str:
     return report["details"][0]["detail"]
 
 
+@POSIX_ONLY
 def test_given_a_process_whose_open_files_are_denied_then_the_refusal_names_that_read(
     setup, children, source
 ):
@@ -765,6 +766,7 @@ def test_given_a_process_whose_cwd_is_denied_then_the_refusal_names_the_cwd_read
     assert f"pid {CHILD_PID} (helper, unreadable, denied cwd)" in _denied(report)
 
 
+@POSIX_ONLY
 def test_given_a_process_with_a_denied_read_then_the_status_cause_names_that_read(
     setup, children, source
 ):
