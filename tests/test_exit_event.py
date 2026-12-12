@@ -279,17 +279,36 @@ def test_given_an_event_budget_at_the_term_floor_then_config_check_accepts_it(se
     assert code == 0
 
 
+LATE_CLASS = """
+[[root]]
+name = "late"
+path = "{late}"
+
+[[class]]
+name = "late"
+kind = "owner-root"
+roots = ["late"]
+grace_seconds = {grace}
+"""
+
+
 def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_deadline(
     setup, children, capsys
 ):
-    grace, budget = 2 * GRACE, 1.0 * TIME_SCALE
-    setup.write(ROOT_ONLY_PASS.format(grace=grace))
+    grace = budget = 2 * GRACE
+    late = setup.tmp_path / "late"
+    late.mkdir()
+    body = ROOT_ONLY_PASS.format(grace=grace).replace(
+        'classes = ["scratch"]', 'classes = ["scratch", "late"]'
+    )
+    setup.write(body + LATE_CLASS.format(late=late.as_posix(), grace=4 * budget))
     text = setup.file.read_text().replace(
         "event_budget_seconds = 120", f"event_budget_seconds = {budget}"
     )
     setup.file.write_text(text)
     first_root, first = _pytest_root(setup, children)
-    third_root, third = _pytest_root(setup, children)
+    third = children.start()
+    third_root = owner.create_root(late, label="t", pid=third.pid, producer="test")
     children.stop(first)
     children.stop(third)
     finished = []
@@ -312,13 +331,12 @@ def test_given_a_third_event_while_the_drain_sleeps_then_the_drain_keeps_one_dea
     assert ended - started < grace + budget + 0.5 * TIME_SCALE
     assert not first_root.exists()
     drained = [v for v in _objects(capsys.readouterr().out) if v.get("reason") == "drained"]
-    assert [(p["pass"], p["outcome"]) for p in drained[0]["passes"]] == [
-        ("fast", "completed"),
-        ("fast", "deferred"),
-    ]
+    assert [(p["pass"], p["outcome"]) for p in drained[0]["passes"]] == [("fast", "completed")]
     assert third_root.exists()
-    assert not any((setup.state / "events" / "pending").iterdir())
-    assert trigger.read_deferred(setup.load()) == ["fast"]
+    waiting = list((setup.state / "events" / "pending").iterdir())
+    assert len(waiting) == 1
+    assert json.loads(waiting[0].read_text())["ready"] > time.time() + budget
+    assert trigger.read_deferred(setup.load()) == []
     marks = json.loads((setup.state / "owner-dead-since.json").read_text())
     assert any(key.startswith(f"{third.pid}:") for key in marks)
 
@@ -385,7 +403,7 @@ def test_given_an_install_event_that_names_no_owner_then_it_gets_the_budget_alon
 
 def test_given_a_named_owner_event_then_its_wait_is_added_to_the_budget(setup, children, capsys):
     budget = 1.0 * TIME_SCALE
-    grace = 3 * budget
+    grace = budget
     _budget_split_config(setup, grace=grace, budget=budget)
     root, process = _pytest_root(setup, children)
     children.stop(process)
