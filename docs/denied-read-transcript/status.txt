@@ -1,0 +1,18 @@
+fast	fresh	last_success=1797080700.811898
+  residency unknown: these processes could not be read
+    pid 3485407	airflow worker -- LocalExecutor: <idle>	/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14	denied open_files
+    pid 3485408	airflow worker -- LocalExecutor: <idle>	/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14	denied open_files
+    pid 3485415	airflow worker -- LocalExecutor: <idle>	/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14	denied open_files
+    pid 3488134	airflow worker -- LocalExecutor: <idle>	/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14	denied open_files
+    pid 3492051	airflow worker -- LocalExecutor: <idle>	/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14	denied open_files
+  measure these processes, then declare each trusted one in [package] residency_unreadable_allow
+cache-trim	never	last_success=None
+guard	never	last_success=None
+retention	never	last_success=None
+precommit-patches	never	last_success=None
+self-clean	never	last_success=None
+git-locks	never	last_success=None
+dolt-cache	never	last_success=None
+venv-slots	never	last_success=None
+worktree-bytecode	never	last_success=None
+daily	never	last_success=None

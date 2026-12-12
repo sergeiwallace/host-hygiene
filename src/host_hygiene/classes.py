@@ -613,7 +613,8 @@ def _quarantined_at(path: Path, deadline: float | None = None) -> float | None:
 def _unreadable_detail(found) -> str:
     cause = unreadable_cause(found.unreadable)
     listed = ", ".join(
-        f"pid {item['pid']} ({item['name']}, {item['exe']})" for item in cause["processes"]
+        f"pid {item['pid']} ({item['name']}, {item['exe']}, denied {item['denied']})"
+        for item in cause["processes"]
     )
     more = f" and {cause['more']} more" if cause["more"] else ""
     return f"{listed}{more}; see [package] residency_unreadable_allow"

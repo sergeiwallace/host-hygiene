@@ -1,0 +1,601 @@
+{
+  "classes": [
+    {
+      "bytes_freed": 0,
+      "class": "session-leftovers",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "owner-process",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "orphan-wait-loops",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "orphan-wait-loops",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "orphan-hog-groups",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "orphan-hog-groups",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "groups": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "stray-floating-panes",
+      "command": {
+        "argv": [
+          "/home/user/projects/example-harness/.venv/bin/python",
+          "/home/user/projects/example-harness/scripts/host_hygiene_command.py",
+          "stray-floating-panes",
+          "--dry-run"
+        ],
+        "exit": 0,
+        "reason": "",
+        "result": {
+          "bytes_freed": 0,
+          "errors": [],
+          "reclaimed": 0,
+          "refused": 0
+        }
+      },
+      "deferred": 0,
+      "details": [],
+      "kind": "command",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "command/refused": 0
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "session-scratch",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/hh-cx-59shwms2",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "over-limit",
+          "stage": "manifest",
+          "target": "/tmp/hh-cx-vjy_e5yj",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/hh-cx-wc3x32jq",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "/tmp/hh-cx-y_phov66/hh-pytest-wjq9ijkc",
+          "inodes": 0,
+          "reason": "nested-owner",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66/hh-pytest-oydremuv",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-cx-y_phov66/hh-pytest-wjq9ijkc",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "alive",
+          "stage": "owner",
+          "target": "/tmp/hh-proof-alive-dccm30dy",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/hh-proof-rsqm832l",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-gul09mg7",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-gul09mg7/hh-cx-3f3thdpk",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "over-limit",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "over-limit",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-hknl16mn",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "unknown",
+          "stage": "owner",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-mvohvzse",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "over-limit",
+          "stage": "manifest",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-cx-ycugi661",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/hh-session-uwgzdkvl/hh-pytest-decemi04",
+          "verdict": "refused"
+        }
+      ],
+      "kind": "owner-root",
+      "nested_scan": {
+        "next": null,
+        "status": "complete"
+      },
+      "over_budget": [],
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "manifest/over-limit": 4,
+        "owner/alive": 1,
+        "owner/nested-owner": 1,
+        "owner/unknown": 5,
+        "residency/unreadable-same-user-process": 4
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "attest-scratch",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "owner-root",
+      "nested_scan": {
+        "next": null,
+        "status": "complete"
+      },
+      "over_budget": [],
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "attest-residue",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 21474836480,
+        "measured_bytes": 0,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "tmp-residue",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "trim": {
+        "active": true,
+        "min_age_seconds": 7200.0,
+        "roots": {
+          "tmp": {
+            "state": "active",
+            "volume": "tmp"
+          }
+        }
+      },
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 10737418240,
+        "measured_bytes": 92065792,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "test-artifacts",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "inodes": 0,
+          "reason": "too-young",
+          "stage": "age",
+          "target": "/tmp/<test-runs>",
+          "verdict": "refused"
+        }
+      ],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "age/too-young": 1
+      },
+      "status": "completed",
+      "trim": {
+        "active": true,
+        "min_age_seconds": 7200.0,
+        "roots": {
+          "tmp": {
+            "state": "active",
+            "volume": "tmp"
+          }
+        }
+      },
+      "would_remove": 0
+    },
+    {
+      "budget": {
+        "evicted": 0,
+        "max_bytes": 10737418240,
+        "measured_bytes": 272637952,
+        "measured_partial": false,
+        "state": "under_budget",
+        "would_evict": 0
+      },
+      "bytes_freed": 0,
+      "class": "tmp-tool-caches",
+      "command": null,
+      "deferred": 0,
+      "details": [
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/<uv-cache>",
+          "verdict": "refused"
+        },
+        {
+          "action": "kept",
+          "bytes_freed": 0,
+          "detail": "pid 3485407 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485408 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3485415 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3488134 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files), pid 3492051 (airflow worker -- LocalExecutor: <idle>, /home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14, denied open_files); see [package] residency_unreadable_allow",
+          "inodes": 0,
+          "reason": "unreadable-same-user-process",
+          "stage": "residency",
+          "target": "/tmp/cx-uv-cache",
+          "verdict": "refused"
+        }
+      ],
+      "kind": "age-residue",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {
+        "residency/unreadable-same-user-process": 2
+      },
+      "status": "completed",
+      "would_remove": 0
+    },
+    {
+      "bytes_freed": 0,
+      "class": "quarantine-purge",
+      "command": null,
+      "deferred": 0,
+      "details": [],
+      "kind": "quarantine",
+      "plan": [],
+      "reason": "",
+      "reclaimed": 0,
+      "refused": {},
+      "status": "completed",
+      "would_remove": 0
+    }
+  ],
+  "dry_run": true,
+  "ended": 1797080722.9017763,
+  "event_deadline": false,
+  "memory": {
+    "available_pct": 74.109,
+    "pressure": false,
+    "reason": "",
+    "status": "ok",
+    "swap_pct": 0.0,
+    "top": [
+      {
+        "name": "dolt",
+        "pid": 1427977,
+        "rss": 1873932288,
+        "swap": 0
+      },
+      {
+        "name": "claude",
+        "pid": 129625,
+        "rss": 1041285120,
+        "swap": 0
+      },
+      {
+        "name": "python",
+        "pid": 1482185,
+        "rss": 377651200,
+        "swap": 0
+      },
+      {
+        "name": "airflow api_server -- host:127.0.0.1 port:8080",
+        "pid": 1323196,
+        "rss": 322920448,
+        "swap": 0
+      },
+      {
+        "name": "airflow",
+        "pid": 1324898,
+        "rss": 243404800,
+        "swap": 0
+      }
+    ]
+  },
+  "outcome": "completed",
+  "over_budget_notice": null,
+  "pass": "fast",
+  "pressure": true,
+  "reason": "",
+  "residency_unknown": {
+    "hint": "measure these processes, then declare each trusted one in [package] residency_unreadable_allow",
+    "more": 0,
+    "processes": [
+      {
+        "denied": "open_files",
+        "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+        "name": "airflow worker -- LocalExecutor: <idle>",
+        "owner": "same-user",
+        "pid": 3485407
+      },
+      {
+        "denied": "open_files",
+        "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+        "name": "airflow worker -- LocalExecutor: <idle>",
+        "owner": "same-user",
+        "pid": 3485408
+      },
+      {
+        "denied": "open_files",
+        "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+        "name": "airflow worker -- LocalExecutor: <idle>",
+        "owner": "same-user",
+        "pid": 3485415
+      },
+      {
+        "denied": "open_files",
+        "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+        "name": "airflow worker -- LocalExecutor: <idle>",
+        "owner": "same-user",
+        "pid": 3488134
+      },
+      {
+        "denied": "open_files",
+        "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+        "name": "airflow worker -- LocalExecutor: <idle>",
+        "owner": "same-user",
+        "pid": 3492051
+      }
+    ]
+  },
+  "started": 1797080715.2948709,
+  "trigger": "manual",
+  "visibility": {
+    "blind": 0,
+    "readable": 67,
+    "reason": "",
+    "state": "visible"
+  },
+  "volumes": [
+    {
+      "bytes_avail": 25714540544,
+      "bytes_pct": 23.729,
+      "bytes_total": 33714909184,
+      "bytes_used": 8000368640,
+      "device": 33,
+      "inodes_pct": 92.883,
+      "name": "tmp",
+      "path": "/tmp",
+      "pressure_pct": 92.883,
+      "quota_pct": null,
+      "quota_reason": "tmpfs-quota-not-mounted",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "critical",
+      "time_to_full_seconds": 2299764.061307187,
+      "trim_exit_pct": 65.0
+    },
+    {
+      "bytes_avail": 871446941696,
+      "bytes_pct": 15.961,
+      "bytes_total": 1080988205056,
+      "bytes_used": 165504884736,
+      "device": 65028,
+      "inodes_pct": 2.597,
+      "name": "home",
+      "path": "/home/user",
+      "pressure_pct": 15.961,
+      "quota_pct": null,
+      "quota_reason": "ESRCH",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "below_warn",
+      "time_to_full_seconds": null,
+      "trim_exit_pct": 65.0
+    },
+    {
+      "bytes_avail": 871446941696,
+      "bytes_pct": 15.961,
+      "bytes_total": 1080988205056,
+      "bytes_used": 165504884736,
+      "device": 65028,
+      "inodes_pct": 2.597,
+      "name": "uv-cache",
+      "path": "/home/user/.cache/uv",
+      "pressure_pct": 15.961,
+      "quota_pct": null,
+      "quota_reason": "ESRCH",
+      "quota_status": "unsupported",
+      "reason": "",
+      "status": "ok",
+      "tier": "below_warn",
+      "time_to_full_seconds": null,
+      "trim_exit_pct": 65.0
+    }
+  ]
+}

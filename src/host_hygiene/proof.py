@@ -401,6 +401,7 @@ class Unreadable:
     name: str
     exe: str
     owner_known: bool
+    read: str = ""
 
     def as_json(self) -> dict[str, object]:
         return {
@@ -408,6 +409,7 @@ class Unreadable:
             "name": self.name or "unreadable",
             "exe": self.exe,
             "owner": "same-user" if self.owner_known else "unknown",
+            "denied": self.read or "unknown",
         }
 
 
@@ -461,19 +463,38 @@ def _maps_linux(pid: int) -> list[str]:
     return paths
 
 
+class _Denied(psutil.AccessDenied):
+    """A residency read the process refused, carrying which one."""
+
+    def __init__(self, pid: int, read: str) -> None:
+        super().__init__(pid)
+        self.read = read
+
+
+def _read(process: psutil.Process, what: str, call: Callable[[], list[str]]) -> list[str]:
+    try:
+        return call()
+    except psutil.NoSuchProcess:
+        raise
+    except psutil.Error as error:
+        raise _Denied(process.pid, what) from error
+
+
 def _view(process: psutil.Process) -> _ProcessView:
     view = _ProcessView(process.pid)
-    view.paths.append(process.cwd())
+    view.paths.extend(_read(process, "cwd", lambda: [process.cwd()]))
     if sys.platform == "win32":
         return view
-    view.paths.extend(item.path for item in process.open_files())
+    view.paths.extend(
+        _read(process, "open_files", lambda: [item.path for item in process.open_files()])
+    )
     if sys.platform.startswith("linux"):
         try:
             view.paths.extend(_maps_linux(process.pid))
         except (FileNotFoundError, ProcessLookupError) as error:
             raise psutil.NoSuchProcess(process.pid) from error
         except PermissionError as error:
-            raise psutil.AccessDenied(process.pid) from error
+            raise _Denied(process.pid, "maps") from error
     return view
 
 
@@ -633,8 +654,9 @@ def _label(process: psutil.Process) -> str:
         return ""
 
 
-def _unreadable(process: psutil.Process, owner_known: bool) -> Unreadable:
-    return Unreadable(process.pid, _label(process), _read_exe(process) or "unreadable", owner_known)
+def _unreadable(process: psutil.Process, owner_known: bool, read: str) -> Unreadable:
+    exe = _read_exe(process) or "unreadable"
+    return Unreadable(process.pid, _label(process), exe, owner_known, read)
 
 
 OWNER_UNKNOWN = "unreadable-process-owner-unknown"
@@ -662,13 +684,14 @@ class ResidencySnapshot:
                 continue
             try:
                 if same is None:
-                    raise psutil.AccessDenied(process.pid)
+                    raise _Denied(process.pid, "owner")
                 views.append(_view(process))
             except psutil.NoSuchProcess:
                 continue
-            except psutil.Error:
+            except psutil.Error as error:
                 if not _allowed(process, allowed, table):
-                    unreadable.append(_unreadable(process, same is True))
+                    read = getattr(error, "read", "process")
+                    unreadable.append(_unreadable(process, same is True, read))
         return cls(tuple(views), tuple(unreadable))
 
     def residents(self, path: Path) -> ResidencyResult:

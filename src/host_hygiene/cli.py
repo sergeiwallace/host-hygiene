@@ -276,7 +276,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             if cause:
                 print("  residency unknown: these processes could not be read")
                 for item in cause.get("processes", []):
-                    print(f"    pid {item['pid']}\t{item['name']}\t{item['exe']}")
+                    denied = item.get("denied", "unknown")
+                    print(f"    pid {item['pid']}\t{item['name']}\t{item['exe']}\tdenied {denied}")
                 if cause.get("more"):
                     print(f"    and {cause['more']} more")
                 print(f"  {cause.get('hint', '')}")
