@@ -1,0 +1,268 @@
+{
+  "backend": "native",
+  "installed_at": null,
+  "now": 1797080708.8013225,
+  "ok": true,
+  "owner_roots": [
+    {
+      "bytes": 17405985,
+      "label": "session",
+      "liveness": "unknown",
+      "path": "/tmp/hh-session-gul09mg7",
+      "pid": 1042995
+    },
+    {
+      "bytes": 11664014,
+      "label": "cx",
+      "liveness": "dead",
+      "path": "/tmp/hh-cx-wc3x32jq",
+      "pid": 3994488
+    },
+    {
+      "bytes": 8160591,
+      "label": "cx",
+      "liveness": "dead",
+      "path": "/tmp/hh-cx-y_phov66",
+      "pid": 3845495
+    },
+    {
+      "bytes": 4458220,
+      "label": "cx",
+      "liveness": "dead",
+      "path": "/tmp/hh-cx-59shwms2",
+      "pid": 3547634
+    },
+    {
+      "bytes": 264,
+      "label": "proof-alive",
+      "liveness": "alive",
+      "path": "/tmp/hh-proof-alive-dccm30dy",
+      "pid": 129625
+    },
+    {
+      "bytes": 258,
+      "label": "proof",
+      "liveness": "dead",
+      "path": "/tmp/hh-proof-rsqm832l",
+      "pid": 911390
+    },
+    {
+      "bytes": null,
+      "label": "cx",
+      "liveness": "dead",
+      "path": "/tmp/hh-cx-vjy_e5yj",
+      "pid": 3224109
+    },
+    {
+      "bytes": null,
+      "label": "session",
+      "liveness": "unknown",
+      "path": "/tmp/hh-session-uwgzdkvl",
+      "pid": 129625
+    }
+  ],
+  "passes": [
+    {
+      "healthy": true,
+      "interval": 300.0,
+      "last_outcome": "completed",
+      "last_run": 1797080700.811898,
+      "last_success": 1797080700.811898,
+      "memory": {
+        "available_pct": 73.988,
+        "pressure": false,
+        "reason": "",
+        "status": "ok",
+        "swap_pct": 0.0,
+        "top": [
+          {
+            "name": "dolt",
+            "pid": 1427977,
+            "rss": 1873932288,
+            "swap": 0
+          },
+          {
+            "name": "claude",
+            "pid": 129625,
+            "rss": 1132441600,
+            "swap": 0
+          },
+          {
+            "name": "python",
+            "pid": 1482185,
+            "rss": 376578048,
+            "swap": 0
+          },
+          {
+            "name": "airflow api_server -- host:127.0.0.1 port:8080",
+            "pid": 1323196,
+            "rss": 322920448,
+            "swap": 0
+          },
+          {
+            "name": "airflow",
+            "pid": 1324898,
+            "rss": 243404800,
+            "swap": 0
+          }
+        ]
+      },
+      "pass": "fast",
+      "residency_unknown": {
+        "hint": "measure these processes, then declare each trusted one in [package] residency_unreadable_allow",
+        "more": 0,
+        "processes": [
+          {
+            "denied": "open_files",
+            "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+            "name": "airflow worker -- LocalExecutor: <idle>",
+            "owner": "same-user",
+            "pid": 3485407
+          },
+          {
+            "denied": "open_files",
+            "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+            "name": "airflow worker -- LocalExecutor: <idle>",
+            "owner": "same-user",
+            "pid": 3485408
+          },
+          {
+            "denied": "open_files",
+            "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+            "name": "airflow worker -- LocalExecutor: <idle>",
+            "owner": "same-user",
+            "pid": 3485415
+          },
+          {
+            "denied": "open_files",
+            "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+            "name": "airflow worker -- LocalExecutor: <idle>",
+            "owner": "same-user",
+            "pid": 3488134
+          },
+          {
+            "denied": "open_files",
+            "exe": "/home/user/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+            "name": "airflow worker -- LocalExecutor: <idle>",
+            "owner": "same-user",
+            "pid": 3492051
+          }
+        ]
+      },
+      "verdict": "fresh"
+    },
+    {
+      "healthy": true,
+      "interval": 3600.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "cache-trim",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 60.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "guard",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 600.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "retention",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 600.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "precommit-patches",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 600.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "self-clean",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 300.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "git-locks",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 900.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "dolt-cache",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 3600.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "venv-slots",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 86400.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "worktree-bytecode",
+      "residency_unknown": null,
+      "verdict": "never"
+    },
+    {
+      "healthy": true,
+      "interval": 86400.0,
+      "last_outcome": null,
+      "last_run": null,
+      "last_success": null,
+      "memory": null,
+      "pass": "daily",
+      "residency_unknown": null,
+      "verdict": "never"
+    }
+  ],
+  "problems": [],
+  "quarantine": [],
+  "state": "scheduled"
+}
