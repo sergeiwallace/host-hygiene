@@ -302,6 +302,16 @@ def _holds_record(directory: str) -> bool:
     return os.path.lexists(os.path.join(directory, owner.OWNER_FILE))
 
 
+def _record_presence(directory: str) -> bool | None:
+    try:
+        os.lstat(os.path.join(directory, owner.OWNER_FILE))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
 def _nested_owner_roots(top: Path, klass: ClassConfig) -> Iterable[os.DirEntry[str]]:
     try:
         info = os.lstat(top)
@@ -338,6 +348,8 @@ def _nested_owner_proof(
     stack = [(str(where), level)]
     seen = 0
     while stack:
+        if ctx.expired():
+            return _nested_refusal("nested-unscanned", str(where))
         directory, depth = stack.pop()
         try:
             entries = [e for e in os.scandir(directory) if e.name != owner.OWNER_FILE]
@@ -354,7 +366,10 @@ def _nested_owner_proof(
                 continue
             if depth + 1 > klass.nested_depth:
                 return _nested_refusal("nested-unscanned", entry.path)
-            if _holds_record(entry.path):
+            holds = _record_presence(entry.path)
+            if holds is None:
+                return _nested_refusal("nested-unscanned", entry.path)
+            if holds:
                 record, refusal = _owner_dead_past_grace(Path(entry.path), klass, ctx)
                 if record is None:
                     return _nested_refusal("nested-unproven", entry.path)
