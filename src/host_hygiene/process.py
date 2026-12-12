@@ -270,6 +270,9 @@ def _end_own_child(child: subprocess.Popen) -> None:
         os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        if child.poll() is None:
+            raise
 
 
 def run_command(
