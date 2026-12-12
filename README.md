@@ -199,7 +199,8 @@ Class kinds:
   regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
   device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
   `flock/unknown` and is kept. With `trim_min_age_seconds` (new in 0.2.0, at least 600) the
-  class takes part in the trim tier, see The trim tier.
+  class takes part in the trim tier, see The trim tier. With `max_bytes` (new in 0.2.0) it
+  also holds its entries under a byte budget, see Class budgets.
 - `tool-command` runs a tool's own cleanup command. `run` may use `{volume}` (the path of the
   `[[volume]]` named by `volume`) and `{shortfall_bytes}` (the bytes needed to fall back below
   `act_pct - exit_margin_pct`). With no shortfall the class records `skipped-not-needed`; with
@@ -245,6 +246,32 @@ the class's `require` proofs and the bound delete. A dry run or `apply = false` 
 nothing, so the volume never falls and the plan lists every candidate the trim floor makes
 eligible. Because the order is by age, a trim class cut short by its deadline starts again
 next pass rather than resuming from a cursor.
+
+### Class budgets
+
+An `age-residue` class with `max_bytes` (new in 0.2.0, a positive integer) keeps its selected
+entries under that many bytes whatever the disk reads:
+
+```toml
+max_bytes = 21474836480       # the class's byte budget
+budget_min_age_seconds = 3600 # at least 600; default trim_min_age_seconds, else min_age_seconds
+budget_scan_seconds = 30      # walk time per pass for the budget
+```
+
+After the age pass (and the trim pass, if any), the class sizes the selected entries still
+present oldest first, by each entry's own mtime, with the same walk as `live_budget_bytes`
+(allocated bytes, one device, no links), for at most `budget_scan_seconds` inside the pass
+deadline. While the bytes counted exceed `max_bytes`, it takes the oldest entry at least
+`budget_min_age_seconds` old that passes the class's `require` proofs and the bound delete;
+an entry held open, locked or younger than the budget floor is kept and still counts. The
+class report carries `budget`: `max_bytes`, `measured_bytes`, `measured_partial`, `state`,
+`evicted` and, for a plan, `would_evict`. `state` is `under_budget` or `over_budget` after a
+complete walk. A walk cut short by its time, or one that meets an entry it cannot read in
+full, sets `measured_partial` and `state = "unknown"`, never `under_budget`. The entries it
+counted are the oldest, so taking the oldest counted entries while the counted bytes alone
+exceed `max_bytes` removes a subset of what a complete walk would, and that is all it takes;
+the next pass walks again. A dry run or `apply = false` lists budget evictions in `plan` as
+`would_remove` and removes nothing.
 
 ### Pressure and pre_run
 

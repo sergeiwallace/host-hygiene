@@ -295,16 +295,20 @@ def _flush(report: ClassReport, kept: dict[str, ProofResult]) -> None:
 def _age_class(
     engine: AgeResidueClass, ctx: RunContext, report: ClassReport, apply: bool, after: str | None
 ) -> str | None:
-    """An age-residue class with a trim floor: trim roots take candidates at the trim floor,
-    oldest first, and a trim-only candidate stops once its volume reads below the trim exit.
-    The order is by age, so a class cut short restarts next pass rather than resuming."""
+    """An age-residue class with a trim floor or a budget.
+
+    Trim roots take candidates at the trim floor, oldest first, and a trim-only candidate
+    stops once its volume reads below the trim exit. Then the budget sizes what is left and
+    takes the oldest entries past the budget floor until the class is under max_bytes. The
+    order is by age, so a class cut short restarts next pass rather than resuming.
+    """
     trim = engine.trim_roots(ctx)
-    if trim is None:
+    if trim is None and engine.klass.max_bytes is None:
         return _path_class(engine, ctx, report, apply, after)
-    report.trim = engine.trim_json(trim)
-    active = {
-        ctx.config.roots[name].path: item.volume for name, item in trim.items() if item.active
-    }
+    if trim is not None:
+        report.trim = engine.trim_json(trim)
+    roots = ctx.config.roots
+    active = {roots[name].path: item.volume for name, item in (trim or {}).items() if item.active}
     found_all = sorted(engine.candidates(ctx), key=lambda c: str(c.path))
     kept: dict[str, ProofResult] = {}
     proved = []
@@ -326,6 +330,7 @@ def _age_class(
         deadline=ctx.command_deadline(),
     )
     stop = _TrimStop(ctx)
+    gone: set[str] = set()
     for position, candidate in enumerate(proved):
         if ctx.expired():
             _flush(report, kept)
@@ -347,8 +352,85 @@ def _age_class(
         report.record(outcome)
         if outcome.reclaimed:
             stop.changed()
+        if outcome.reclaimed or outcome.action == "planned":
+            gone.add(path)
+    if engine.klass.max_bytes is not None:
+        remaining = [c for c in found_all if str(c.path) not in gone]
+        _budget(engine, ctx, report, apply, remaining, kept)
     _flush(report, kept)
     return None
+
+
+BUDGET_EVICTABLE = {("age", "too-young"), ("trim", "below-exit")}
+
+
+def _budget(
+    engine: AgeResidueClass,
+    ctx: RunContext,
+    report: ClassReport,
+    apply: bool,
+    remaining: list[Candidate],
+    kept: dict[str, ProofResult],
+) -> None:
+    """Take the oldest counted entries, each past the budget floor and proved, while the
+    counted bytes exceed max_bytes. A partial walk counts a floor of the true total over the
+    same oldest-first order, so what it takes is a subset of what a full walk would."""
+    klass = engine.klass
+    deadline = time.monotonic() + klass.budget_scan_seconds
+    if ctx.deadline is not None:
+        deadline = min(deadline, ctx.deadline)
+    walk = engine.budget_walk(remaining, deadline)
+    total = walk.bytes
+    chosen: list[tuple[Candidate, int]] = []
+    for found, size in walk.counted:
+        if total <= klass.max_bytes:
+            break
+        path = str(found.path)
+        if path not in kept or (kept[path].stage, kept[path].reason) not in BUDGET_EVICTABLE:
+            continue
+        candidate, proof = _bound_proof(engine, ctx, found, min_age=klass.budget_min_age_seconds)
+        if not proof.proved:
+            kept[path] = proof
+            continue
+        chosen.append((candidate, size))
+        total -= size
+    vetoed = delete.veto(
+        [str(c.path) for c, _ in chosen],
+        ctx.config.package.delete_veto,
+        deadline=ctx.command_deadline(),
+    )
+    evicted = planned = 0
+    for position, (candidate, size) in enumerate(chosen):
+        path = str(candidate.path)
+        if ctx.expired():
+            _deferred(ctx, report, len(chosen) - position)
+            total += sum(size for _, size in chosen[position:])
+            break
+        if path in vetoed:
+            kept[path] = refused("veto", "kept-by-veto")
+            total += size
+            continue
+        kept.pop(path, None)
+        outcome = _reclaim_one(engine, ctx, candidate, apply)
+        report.record(outcome)
+        if outcome.reclaimed:
+            evicted += 1
+        elif outcome.action == "planned":
+            planned += 1
+        else:
+            total += size
+    if walk.partial:
+        state = "unknown"
+    else:
+        state = "under_budget" if total <= klass.max_bytes else "over_budget"
+    report.budget = {
+        "max_bytes": klass.max_bytes,
+        "measured_bytes": walk.bytes,
+        "measured_partial": walk.partial,
+        "state": state,
+        "evicted": evicted,
+        "would_evict": planned,
+    }
 
 
 def _broker_timed_out(outcome: Outcome) -> bool:

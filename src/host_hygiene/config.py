@@ -43,6 +43,7 @@ TERM_MARGIN_SECONDS = 30.0
 DEFAULT_LIVE_BUDGET_SCAN_SECONDS = 20.0
 DEFAULT_NESTED_SCAN_MAX_ENTRIES = 200000
 DEFAULT_MIN_AGE_SECONDS = 21600
+DEFAULT_BUDGET_SCAN_SECONDS = 30.0
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 EVENT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -97,6 +98,9 @@ CLASS_KEYS = {
         "exclude",
         "min_age_seconds",
         "trim_min_age_seconds",
+        "max_bytes",
+        "budget_min_age_seconds",
+        "budget_scan_seconds",
         "require",
     },
     "tool-command": {
@@ -197,6 +201,9 @@ class ClassConfig:
     exclude: tuple[str, ...] = ()
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS
     trim_min_age_seconds: float | None = None
+    max_bytes: int | None = None
+    budget_min_age_seconds: float | None = None
+    budget_scan_seconds: float = DEFAULT_BUDGET_SCAN_SECONDS
     require: tuple[str, ...] = ()
     run: tuple[str, ...] = ()
     timeout_seconds: float = 600.0
@@ -265,7 +272,13 @@ class Config:
         }
 
 
-TUNING_KEYS = ("trim_min_age_seconds", "target")
+TUNING_KEYS = (
+    "trim_min_age_seconds",
+    "max_bytes",
+    "budget_min_age_seconds",
+    "budget_scan_seconds",
+    "target",
+)
 
 
 def _tuning(klass: ClassConfig) -> dict[str, Any]:
@@ -678,6 +691,20 @@ def _class(
             age = DEFAULT_MIN_AGE_SECONDS
         values["min_age_seconds"] = float(age)
         values["trim_min_age_seconds"] = _age_floor(check, raw, "trim_min_age_seconds", where)
+        budget = raw.get("max_bytes")
+        if budget is not None and (
+            isinstance(budget, bool) or not isinstance(budget, int) or budget < 1
+        ):
+            check.add(f"{where}: max_bytes must be a positive integer")
+            budget = None
+        values["max_bytes"] = budget
+        floor = _age_floor(check, raw, "budget_min_age_seconds", where)
+        if floor is None:
+            floor = values["trim_min_age_seconds"] or values["min_age_seconds"]
+        values["budget_min_age_seconds"] = floor
+        values["budget_scan_seconds"] = _seconds(
+            check, raw, "budget_scan_seconds", DEFAULT_BUDGET_SCAN_SECONDS, where, zero=False
+        )
     if kind in COMMAND_KINDS:
         run = raw.get("run")
         if not _strings(run) or not run:

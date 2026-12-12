@@ -201,6 +201,7 @@ class ClassReport:
     command: dict[str, Any] | None = None
     over_budget: list[dict[str, Any]] | None = None
     trim: dict[str, Any] | None = None
+    budget: dict[str, Any] | None = None
 
     def record(self, outcome: Outcome) -> None:
         if outcome.action == "planned":
@@ -233,6 +234,7 @@ class ClassReport:
             "command": self.command,
             **({} if self.over_budget is None else {"over_budget": self.over_budget}),
             **({} if self.trim is None else {"trim": self.trim}),
+            **({} if self.budget is None else {"budget": self.budget}),
         }
 
 
@@ -460,6 +462,8 @@ def tree_size(path: Path, deadline: float) -> TreeSize:
     except OSError:
         return TreeSize(0, {}, True)
     total = allocated_bytes(top)
+    if not real_dir(top):
+        return TreeSize(total, {}, False)
     children: dict[str, int] = {}
     stack: list[tuple[str, str | None]] = [(str(path), None)]
     partial = False
@@ -590,6 +594,13 @@ def compile_patterns(patterns: Iterable[str]) -> re.Pattern[str] | None:
 TRIM_ACTIVE = "active"
 
 
+@dataclass
+class BudgetWalk:
+    counted: list[tuple[Candidate, int]] = field(default_factory=list)
+    bytes: int = 0
+    partial: bool = False
+
+
 @dataclass(frozen=True)
 class TrimRoot:
     volume: str | None
@@ -648,6 +659,29 @@ class AgeResidueClass:
                 name: {"volume": item.volume, "state": item.state} for name, item in roots.items()
             },
         }
+
+    def budget_walk(self, candidates: Iterable[Candidate], deadline: float) -> BudgetWalk:
+        """Size *candidates* oldest first, by each entry's own mtime, until *deadline*.
+
+        The counted entries are always the oldest prefix. A walk that stops at the deadline,
+        or meets an entry it could not read in full, is partial, and its total is a floor.
+        """
+        dated = []
+        for candidate in candidates:
+            try:
+                dated.append((os.lstat(candidate.path).st_mtime, str(candidate.path), candidate))
+            except OSError:
+                continue
+        walk = BudgetWalk()
+        for _, _, candidate in sorted(dated, key=lambda item: item[:2]):
+            if time.monotonic() >= deadline:
+                walk.partial = True
+                break
+            size = tree_size(candidate.path, deadline)
+            walk.counted.append((candidate, size.bytes))
+            walk.bytes += size.bytes
+            walk.partial = walk.partial or size.partial
+        return walk
 
     def trim_only(self, path: Path, now: float) -> bool:
         """Whether *path* is eligible only through the trim floor, not by min_age_seconds."""
