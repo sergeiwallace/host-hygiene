@@ -5,8 +5,9 @@
 [package]
 apply = false
 state_dir = "auto"
-# Time for an event's passes, started after its grace wait; at least the largest
-# owner-process term_seconds + 30.
+# Time for an event's passes, started after its grace wait, and the longest grace an
+# event waits for; a longer grace is drained by a later event or scheduled pass. At least
+# the largest owner-process term_seconds + 30.
 event_budget_seconds = 120
 delete_veto = []
 # The veto is asked about at most veto_batch paths per call, and each batch is reclaimed
