@@ -130,6 +130,7 @@ class RunContext:
     readings: dict[str, measure.Reading] = field(default_factory=dict)
     deadline: float | None = None
     _snapshot: ResidencySnapshot | None = None
+    _tmpdirs: TmpdirSnapshot | None = None
     _keep_exe: frozenset[str] | None = None
     unreadable: dict[int, Unreadable] = field(default_factory=dict)
     event_bound: bool = False
@@ -155,6 +156,15 @@ class RunContext:
 
     def processes_changed(self) -> None:
         self._snapshot = None
+        self._tmpdirs = None
+
+    def tmpdirs(self) -> TmpdirSnapshot:
+        if self._tmpdirs is None:
+            self._tmpdirs = self.fresh_tmpdirs()
+        return self._tmpdirs
+
+    def fresh_tmpdirs(self) -> TmpdirSnapshot:
+        return TmpdirSnapshot.take(self.config.package.residency_unreadable_allow)
 
     def keep_exe(self) -> frozenset[str]:
         if self._keep_exe is None:
@@ -722,6 +732,9 @@ class AgeResidueClass:
             residency="not-resident" in self.klass.require,
             flock="no-flock" in self.klass.require,
         )
+        if refusal is None and "not-tmpdir" in self.klass.require:
+            markers = ctx.tmpdirs() if path is None else ctx.fresh_tmpdirs()
+            refusal = markers.check(candidate.path)
         return refusal or PROVED
 
 
@@ -745,17 +758,24 @@ def _normal(path: str) -> str:
     return os.path.normcase(resolved) if sys.platform == "win32" else resolved
 
 
-def _marked(proc: psutil.Process, root: Path) -> bool | None:
+TMPDIR_NAMES = ("TMPDIR", "TEMP", "TMP")
+
+
+def _markers(proc: psutil.Process, names: Iterable[str]) -> tuple[str, ...] | None:
+    """The normalised temp-dir variables *names* of *proc*: none when it is gone, None when
+    its environment cannot be read."""
     try:
         environment = proc.environ()
     except psutil.NoSuchProcess:
-        return False
+        return ()
     except (psutil.Error, OSError):
         return None
-    wanted = _normal(str(root))
-    return any(
-        environment.get(name) and _normal(environment[name]) == wanted for name in _marker_names()
-    )
+    return tuple(_normal(environment[name]) for name in names if environment.get(name))
+
+
+def _marked(proc: psutil.Process, root: Path) -> bool | None:
+    found = _markers(proc, _marker_names())
+    return None if found is None else _normal(str(root)) in found
 
 
 def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
@@ -765,15 +785,44 @@ def _marked_pids(roots: list[Path]) -> dict[Path, set[int]]:
     for proc in proof.PROCESS_SOURCE():
         if proc.pid == own or _same_user(proc) is not True:
             continue
-        try:
-            environment = proc.environ()
-        except (psutil.Error, OSError):
-            continue
-        for name in _marker_names():
-            value = environment.get(name)
-            if value and _normal(value) in wanted:
-                found[wanted[_normal(value)]].add(proc.pid)
+        for value in _markers(proc, _marker_names()) or ():
+            if value in wanted:
+                found[wanted[value]].add(proc.pid)
     return found
+
+
+@dataclass(frozen=True)
+class TmpdirSnapshot:
+    """Every same-user process's TMPDIR, TEMP and TMP, and the pids whose environment could
+    not be read. A process the residency allow list trusts is skipped for both."""
+
+    markers: tuple[str, ...]
+    unreadable: tuple[int, ...]
+
+    @classmethod
+    def take(cls, allow: tuple[proof.AllowEntry, ...] = ()) -> TmpdirSnapshot:
+        own = os.getpid()
+        table = {proc.pid: proc for proc in proof.PROCESS_SOURCE()}
+        markers: list[str] = []
+        unreadable: list[int] = []
+        for proc in table.values():
+            same = None if proc.pid == own else _same_user(proc)
+            if proc.pid == own or same is False:
+                continue
+            found = None if same is None else _markers(proc, TMPDIR_NAMES)
+            if found is not None:
+                markers.extend(found)
+            elif not proof._allowed(proc, allow, table):
+                unreadable.append(proc.pid)
+        return cls(tuple(markers), tuple(unreadable))
+
+    def check(self, path: Path) -> ProofResult | None:
+        root = _normal(str(path))
+        if any(proof._inside(marker, root) for marker in self.markers):
+            return refused("tmpdir", "in-use")
+        if self.unreadable:
+            return refused("tmpdir", "unknown")
+        return None
 
 
 class OwnerProcessClass:

@@ -195,7 +195,12 @@ Class kinds:
   residency alone keeps the root. One pid is signalled at a time; there is no group signal.
 - `age-residue` removes entries matching `match` (and not `exclude`) older than
   `min_age_seconds` (at least 600). It must list its proofs in `require`, from `not-resident`,
-  `no-flock` and `visible`. `no-flock` probes every file in a directory candidate, and a
+  `no-flock`, `visible` and `not-tmpdir`. `not-tmpdir` (new in 0.2.0) keeps a candidate while
+  any same-user process has `TMPDIR`, `TEMP` or `TMP` equal to the candidate or inside it
+  (`tmpdir/in-use`), so the idle temp dir of a running session is never removed for its age.
+  A same-user process whose environment cannot be read keeps every candidate as
+  `tmpdir/unknown`, unless `[package] residency_unreadable_allow` trusts it; the proof runs
+  again after the move into quarantine. `no-flock` probes every file in a directory candidate, and a
   regular-file candidate itself, for a lock. Any other candidate type (a socket, a FIFO, a
   device, a symlink to a directory or a dangling one, a reparse-point file on Windows) reads
   `flock/unknown` and is kept. With `trim_min_age_seconds` (new in 0.2.0, at least 600) the
