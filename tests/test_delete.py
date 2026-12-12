@@ -347,7 +347,9 @@ def test_given_a_veto_that_prints_a_path_when_a_pass_runs_then_that_path_is_kept
     assert result.classes[0]["refused"] == {"veto/kept-by-veto": 1}
 
 
-def test_given_a_veto_that_exits_1_when_a_pass_runs_then_the_whole_batch_is_kept(setup, children):
+def test_given_a_veto_that_exits_1_when_a_pass_runs_then_the_whole_batch_is_kept_unjudged(
+    setup, children
+):
     first, first_owner = dead_owner_root(setup, children, "first")
     second, second_owner = dead_owner_root(setup, children, "second")
     script = setup.script("veto.py", "import sys\nsys.stdin.read()\nraise SystemExit(1)\n")
@@ -358,10 +360,10 @@ def test_given_a_veto_that_exits_1_when_a_pass_runs_then_the_whole_batch_is_kept
     result = run_pass(setup.load(), "fast")
 
     assert first.exists() and second.exists()
-    assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+    assert result.classes[0]["refused"] == {"veto/unjudged": 2}
 
 
-def test_given_a_veto_that_times_out_when_a_pass_runs_then_the_whole_batch_is_kept(
+def test_given_a_veto_that_times_out_when_a_pass_runs_then_the_whole_batch_is_kept_unjudged(
     setup, children, monkeypatch
 ):
     first, first_owner = dead_owner_root(setup, children, "first")
@@ -384,10 +386,10 @@ def test_given_a_veto_that_times_out_when_a_pass_runs_then_the_whole_batch_is_ke
 
     assert [(r.returncode, r.reason) for r in results] == [(None, "timeout")]
     assert first.exists() and second.exists()
-    assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+    assert result.classes[0]["refused"] == {"veto/unjudged": 2}
 
 
-def test_given_a_veto_that_cannot_be_spawned_when_a_pass_runs_then_the_whole_batch_is_kept(
+def test_given_a_veto_that_cannot_be_spawned_when_a_pass_runs_then_the_whole_batch_is_kept_unjudged(
     setup, children
 ):
     first, first_owner = dead_owner_root(setup, children, "first")
@@ -400,7 +402,7 @@ def test_given_a_veto_that_cannot_be_spawned_when_a_pass_runs_then_the_whole_bat
     result = run_pass(setup.load(), "fast")
 
     assert first.exists() and second.exists()
-    assert result.classes[0]["refused"] == {"veto/kept-by-veto": 2}
+    assert result.classes[0]["refused"] == {"veto/unjudged": 2}
 
 
 def test_given_a_windows_entry_replaced_before_its_handle_delete_then_the_replacement_survives(

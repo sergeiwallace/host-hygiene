@@ -17,6 +17,7 @@ RESIDENCY_NAME_READS = {
     ("proof.py", "_named_child"),
     ("proof.py", "_parent_matches"),
     ("proof.py", "_label"),
+    ("classes.py", "_command_line"),
 }
 
 

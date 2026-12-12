@@ -9,6 +9,11 @@ state_dir = "auto"
 # owner-process term_seconds + 30.
 event_budget_seconds = 120
 delete_veto = []
+# The veto is asked about at most veto_batch paths per call, and each batch is reclaimed
+# before the next call; a call that cannot start, runs past veto_timeout_seconds or exits
+# non-zero keeps its batch as veto/unjudged.
+veto_batch = 200
+veto_timeout_seconds = 60
 scheduler = "native"
 pre_run = []
 # A process whose open files and cwd cannot be read keeps every root, because it might hold a
@@ -113,8 +118,9 @@ trim_min_age_seconds = 7200
 max_bytes = 21474836480
 budget_min_age_seconds = 3600
 budget_scan_seconds = 30
-# not-tmpdir keeps an entry that is, or holds, a running process's TMPDIR, TEMP or TMP.
-require = ["not-resident", "no-flock", "visible", "not-tmpdir"]
+# not-tmpdir keeps an entry that is, or holds, a running process's TMPDIR, TEMP or TMP;
+# not-argv keeps one a running process names on its command line, such as pytest --basetemp.
+require = ["not-resident", "no-flock", "visible", "not-tmpdir", "not-argv"]
 
 [[class]]
 name = "uv-cache"
