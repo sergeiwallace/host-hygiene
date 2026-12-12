@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import sys
 import threading
 import time
 import types
 
+import psutil
 import pytest
 from conftest import BUDGET_SECONDS, TIME_SCALE, alive, cli_json, run_cli
 
-from host_hygiene import owner, pytest_plugin, trigger
+from host_hygiene import owner, process, pytest_plugin, trigger
 from host_hygiene.cli import main
 from host_hygiene.state import single_flight
 
@@ -392,3 +394,21 @@ def test_given_a_named_owner_event_then_its_wait_is_added_to_the_budget(setup, c
     assert value["passes"] == [{"pass": "fast", "outcome": "completed", "trigger": "pytest-end"}]
     assert not root.exists()
     assert elapsed >= grace
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+def test_given_a_command_that_exits_as_its_deadline_cuts_it_then_ending_it_raises_nothing():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "pass"], start_new_session=True, stdout=subprocess.DEVNULL
+    )
+    deadline = time.monotonic() + 10 * TIME_SCALE
+    while psutil.Process(child.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    reap = child.poll
+    racing = [None]
+    child.poll = lambda: racing.pop() if racing else reap()
+
+    process._end_own_child(child)
+
+    assert child.wait(timeout=5 * TIME_SCALE) == 0
