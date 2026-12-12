@@ -82,17 +82,26 @@ def _by_class(value: dict) -> dict[str, dict]:
 def test_given_a_nested_walk_longer_than_the_pass_when_passes_repeat_then_a_later_class_runs(
     setup, children, capsys, slow_reads
 ):
+    """Each pass that stops short moves the cursor forward, so the walk ends and the later
+    class runs. The pass count is bounded by the tree, not by how fast the runner reads."""
     budget = 1.0 * TIME_SCALE
+    width = 60
     _write(setup, budget=budget, depth=4)
-    _live_wide_root(setup, children, 60)
+    _live_wide_root(setup, children, width)
 
     statuses = []
-    for _ in range(8):
+    reached: list[str] = []
+    for _ in range(width + 2):
         value, took = _pass(capsys, setup)
         assert took < budget + SLACK_SECONDS
-        statuses.append(_by_class(value)["later"]["status"])
+        reports = _by_class(value)
+        statuses.append(reports["later"]["status"])
         if statuses[-1] == "completed":
             break
+        following = reports["scratch"]["nested_scan"]["next"]
+        if following is not None:
+            assert not reached or following["at"] > reached[-1], (reached, following)
+            reached.append(following["at"])
 
     assert statuses[-1] == "completed", statuses
 
