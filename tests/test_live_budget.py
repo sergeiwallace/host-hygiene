@@ -224,3 +224,18 @@ def test_given_a_non_positive_budget_then_config_check_refuses_it(setup, capsys)
 
     assert code == 2
     assert "live_budget_bytes must be a positive integer" in err
+
+
+def test_given_a_live_root_over_budget_when_the_pass_runs_then_its_owner_record_is_not_listed(
+    setup, children, capsys
+):
+    _config(setup)
+    _, root, _ = _live_session(setup, children)
+    assert (root / owner.OWNER_FILE).is_file()
+
+    value = _run(capsys, setup)
+
+    (found,) = value["classes"][0]["over_budget"]
+    listed = {row["path"] for row in found["largest"]}
+    assert str(root / owner.OWNER_FILE) not in listed
+    assert str(root / "note.txt") in listed
